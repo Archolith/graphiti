@@ -28,7 +28,11 @@ from graphiti_core.driver.driver import (
     GraphProvider,
 )
 from graphiti_core.edges import EntityEdge, get_entity_edge_from_record
-from graphiti_core.fulltext_ranking import active_fulltext_ranking, fulltext_ranking_key
+from graphiti_core.fulltext_ranking import (
+    active_fulltext_ranking,
+    fulltext_ranking,
+    fulltext_ranking_key,
+)
 from graphiti_core.graph_queries import (
     get_nodes_query,
     get_relationships_query,
@@ -193,7 +197,9 @@ async def edge_fulltext_search(
     key = fulltext_ranking_key('edge', query, search_filter, group_ids, limit)
     served = hook.ranking('edge', key)
     if served is None:
-        found = await _edge_fulltext_search_live(driver, query, search_filter, group_ids, limit)
+        # A search interface may delegate back to this function; only this call records.
+        with fulltext_ranking(None):
+            found = await _edge_fulltext_search_live(driver, query, search_filter, group_ids, limit)
         hook.observed('edge', key, [item.uuid for item in found])
         return found
     uuids = list(served)
@@ -553,7 +559,9 @@ async def node_fulltext_search(
     key = fulltext_ranking_key('node', query, search_filter, group_ids, limit)
     served = hook.ranking('node', key)
     if served is None:
-        found = await _node_fulltext_search_live(driver, query, search_filter, group_ids, limit)
+        # A search interface may delegate back to this function; only this call records.
+        with fulltext_ranking(None):
+            found = await _node_fulltext_search_live(driver, query, search_filter, group_ids, limit)
         hook.observed('node', key, [item.uuid for item in found])
         return found
     uuids = list(served)

@@ -170,3 +170,39 @@ def test_the_binding_is_scoped_to_the_block():
             assert active_fulltext_ranking() is None
         assert active_fulltext_ranking() is hook
     assert active_fulltext_ranking() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('lane', 'search', 'live_name', 'cls'), LANES)
+async def test_a_search_interface_that_delegates_back_is_recorded_once(
+    monkeypatch, lane, search, live_name, cls
+):
+    """A driver's search interface may call this same function again for the stock query."""
+    stock_driver = Mock(search_interface=None)
+
+    async def stock_query(driver, query, search_filter, group_ids, limit):
+        assert driver is stock_driver
+        return [item('a')]
+
+    class DelegatingInterface:
+        async def node_fulltext_search(self, driver, *args):
+            return await search_utils.node_fulltext_search(stock_driver, *args)
+
+        async def edge_fulltext_search(self, driver, *args):
+            return await search_utils.edge_fulltext_search(stock_driver, *args)
+
+    real_live = getattr(search_utils, live_name)
+
+    async def live(driver, *args):
+        if driver is stock_driver:
+            return await stock_query(driver, *args)
+        return await real_live(driver, *args)
+
+    monkeypatch.setattr(search_utils, live_name, live)
+    hook = Hook()
+    with fulltext_ranking(hook):
+        found = await search(Mock(search_interface=DelegatingInterface()), 'q', SearchFilters())
+
+    assert [f.uuid for f in found] == ['a']
+    assert [c[0] for c in hook.calls] == ['ranking', 'observed']
+    assert active_fulltext_ranking() is None
