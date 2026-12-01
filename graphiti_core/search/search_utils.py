@@ -245,7 +245,7 @@ async def edge_fulltext_search(
                 """
                 + get_entity_edge_return_query(GraphProvider.NEPTUNE)
                 + """
-                ORDER BY score DESC LIMIT $limit
+                ORDER BY score DESC, e.uuid ASC LIMIT $limit
                 """
             )
 
@@ -270,7 +270,7 @@ async def edge_fulltext_search(
             """
             + get_entity_edge_return_query(driver.provider)
             + """
-            ORDER BY score DESC
+            ORDER BY score DESC, e.uuid ASC
             LIMIT $limit
             """
         )
@@ -383,7 +383,7 @@ async def edge_similarity_search(
                     r.valid_at AS valid_at,
                     r.invalid_at AS invalid_at,
                     properties(r) AS attributes
-                ORDER BY i.score DESC
+                ORDER BY i.score DESC, r.uuid ASC
                 LIMIT $limit
                     """
             records, _, _ = await driver.execute_query(
@@ -410,7 +410,7 @@ async def edge_similarity_search(
             """
             + get_entity_edge_return_query(driver.provider)
             + """
-            ORDER BY score DESC
+            ORDER BY score DESC, e.uuid ASC
             LIMIT $limit
             """
         )
@@ -563,7 +563,7 @@ async def node_fulltext_search(
                                 """
                 + get_entity_node_return_query(driver.provider)
                 + """
-                ORDER BY i.score DESC
+                ORDER BY i.score DESC, n.uuid ASC
                 LIMIT $limit
                             """
             )
@@ -586,7 +586,7 @@ async def node_fulltext_search(
             + filter_query
             + """
             WITH n, score
-            ORDER BY score DESC
+            ORDER BY score DESC, n.uuid ASC
             LIMIT $limit
             RETURN
             """
@@ -673,7 +673,7 @@ async def node_similarity_search(
                                                                                                                                                                 """
                 + get_entity_node_return_query(driver.provider)
                 + """
-                    ORDER BY i.score DESC
+                    ORDER BY i.score DESC, n.uuid ASC
                     LIMIT $limit
                 """
             )
@@ -703,7 +703,7 @@ async def node_similarity_search(
             """
             + get_entity_node_return_query(driver.provider)
             + """
-            ORDER BY score DESC
+            ORDER BY score DESC, n.uuid ASC
             LIMIT $limit
             """
         )
@@ -1323,7 +1323,7 @@ async def get_relevant_edges(
         MATCH ()-[e]->()
         WHERE id(e) = edge.id
         WITH edge, e
-        ORDER BY edge.score DESC
+        ORDER BY edge.score DESC, e.uuid ASC
         RETURN edge.uuid AS search_edge_uuid,
             collect({
                 uuid: e.uuid,
@@ -1366,7 +1366,7 @@ async def get_relevant_edges(
             + """ AS score
             WHERE score > $min_score
             WITH edge, e, score
-            ORDER BY score DESC
+            ORDER BY score DESC, e.uuid ASC
             RETURN
                 edge.uuid AS search_edge_uuid,
                 collect({
@@ -1465,7 +1465,7 @@ async def get_edge_invalidation_candidates(
         MATCH ()-[e]->()
         WHERE id(e) = edge.id
         WITH edge, e
-        ORDER BY edge.score DESC
+        ORDER BY edge.score DESC, e.uuid ASC
         RETURN edge.uuid AS search_edge_uuid,
             collect({
                 uuid: e.uuid,
@@ -1508,7 +1508,7 @@ async def get_edge_invalidation_candidates(
             + """ AS score
             WHERE score > $min_score
             WITH edge, e, score
-            ORDER BY score DESC
+            ORDER BY score DESC, e.uuid ASC
             RETURN
                 edge.uuid AS search_edge_uuid,
                 collect({

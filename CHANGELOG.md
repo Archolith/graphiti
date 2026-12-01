@@ -5,6 +5,29 @@ This file covers the Archolith maintenance fork published as
 The package still imports as `graphiti_core`. For the upstream project's release
 history, see [getzep/graphiti](https://github.com/getzep/graphiti/releases).
 
+## 0.32.1.post3 — 2026-12-01
+
+[Source tag](https://github.com/Archolith/graphiti/tree/v0.32.1.post3) ·
+[PyPI files](https://pypi.org/project/archolith-graphiti-core/0.32.1.post3/)
+
+### Added
+
+Candidate-universe capture for replay (Archolith/menhir#469). Label: `Menhir policy divergence`.
+Every default keeps the behavior of today.
+
+- `add_episode(resolution_trace=...)`: a `ResolutionTrace` that gets the candidate pools of node and
+  edge resolution (empty pools too), the context episodes (`record_context_episodes`), the endpoint
+  lookups of edge resolution (`record_endpoint_lookup`) and the exact-name lookups
+  (`record_name_lookup`). Rejected with concurrent ingestion.
+- `add_episode(uuid_seed=...)`: new nodes and edges get uuids from the seed and their position in
+  the extraction order. `None` keeps `uuid4`. Rejected with concurrent ingestion.
+- `add_episode(prompt_attributes='declared')`: the dedupe candidates and the summary and attribute
+  prompts show only the attributes that the entity type declares. `'all'` (the default) is the
+  upstream behavior. Rejected with concurrent ingestion.
+- A `uuid` tie-break (`ASC`) after the existing order in node and edge similarity and fulltext
+  search, relevant-edge and invalidation-candidate queries, `EntityNode.get_by_names`,
+  `EntityNode.get_by_attribute_values` and `retrieve_episodes` (after `created_at`).
+
 ## 0.31.2.post4 — 2026-11-22
 
 [Source tag](https://github.com/Archolith/graphiti/tree/v0.31.2.post4) ·

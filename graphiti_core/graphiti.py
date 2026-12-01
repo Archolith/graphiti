@@ -96,6 +96,7 @@ from graphiti_core.search.search_utils import (
     RELEVANT_SCHEMA_LIMIT,
     get_mentioned_nodes,
 )
+from graphiti_core.seeded_uuids import reseed_extraction, seeded_uuid
 from graphiti_core.telemetry import capture_event
 from graphiti_core.tracer import Tracer, create_tracer
 from graphiti_core.utils.bulk_utils import (
@@ -130,6 +131,7 @@ from graphiti_core.utils.maintenance.graph_data_operations import (
     retrieve_episodes,
 )
 from graphiti_core.utils.maintenance.node_operations import (
+    PromptAttributes,
     _extract_entity_summaries_batch,
     _identity_type_for_node,
     extract_attributes_from_nodes,
@@ -298,6 +300,11 @@ _CORE_EDGE_FIELDS = frozenset(
         'reference_time',
     }
 )
+
+
+def _kwargs_if(condition: bool, **kwargs: Any) -> dict[str, Any]:
+    """Keyword arguments to forward only when `condition` holds (typed for pyright)."""
+    return kwargs if condition else {}
 
 
 class Graphiti:
@@ -699,11 +706,17 @@ class Graphiti:
         self,
         new_episode_uuid: str | None = None,
         publish_fence: PublishFence | None = None,
+        resolution_trace: 'ResolutionTrace | None' = None,
+        uuid_seed: str | None = None,
+        prompt_attributes: PromptAttributes | None = None,
     ) -> None:
         """Raise when a fork seam is in use, because concurrent ingestion does not carry them."""
         seams = {
             'new_episode_uuid': new_episode_uuid,
             'publish_fence': publish_fence,
+            'resolution_trace': resolution_trace,
+            'uuid_seed': uuid_seed,
+            'prompt_attributes': prompt_attributes,
             'single_episode_extraction_hook': self.single_episode_extraction_hook,
             'identity_gate_hook': self.identity_gate_hook,
             'candidate_filter_hook': self.candidate_filter_hook,
@@ -1266,6 +1279,7 @@ class Graphiti:
         identity_properties: dict[str, list[str]] | None = None,
         clients: GraphitiClients | None = None,
         trace: 'ResolutionTrace | None' = None,
+        prompt_attributes: PromptAttributes = 'all',
     ) -> None:
         """Fold endpoints materialized by ``extract_edges`` into the resolved node set.
 
@@ -1278,6 +1292,8 @@ class Graphiti:
         clients = clients or self.clients
         # Pass `trace` only when it is set, so the serial path makes the calls of today.
         trace_kwargs: dict[str, Any] = {'trace': trace} if trace is not None else {}
+        if prompt_attributes != 'all':
+            trace_kwargs['prompt_attributes'] = prompt_attributes
         nodes_by_name = {_normalize_string_exact(node.name): node for node in nodes}
         known_uuids = {node.uuid for node in nodes}
 
@@ -1341,6 +1357,8 @@ class Graphiti:
         identity_properties: dict[str, list[str]] | None = None,
         clients: GraphitiClients | None = None,
         trace: 'ResolutionTrace | None' = None,
+        uuid_seed: str | None = None,
+        prompt_attributes: PromptAttributes = 'all',
     ) -> tuple[list[EntityEdge], list[EntityEdge], list[EntityEdge]]:
         """Extract edges from episode(s) and resolve against the existing graph.
 
@@ -1387,6 +1405,14 @@ class Graphiti:
                 strict_edge_types,
                 custom_extraction_instructions,
             )
+            if uuid_seed is not None:
+                # Edges and endpoint nodes of the separate route get seeded uuids in list order.
+                reseed_extraction(
+                    uuid_seed,
+                    materialized_nodes,
+                    extracted_edges,
+                    node_kind='endpoint',
+                )
 
         # Merge only nodes that extract_edges newly materialized — never the full
         # pre-resolution extracted_nodes list, which also contains deduped duplicates
@@ -1402,6 +1428,7 @@ class Graphiti:
                 identity_properties=identity_properties,
                 clients=clients,
                 trace=trace,
+                prompt_attributes=prompt_attributes,
             )
 
         edges = resolve_edge_pointers(extracted_edges, uuid_map)
@@ -1434,6 +1461,7 @@ class Graphiti:
         clients: GraphitiClients | None = None,
         publish_fence: PublishFence | None = None,
         previous_episode_uuids: Sequence[str] | None = None,
+        uuid_seed: str | None = None,
     ) -> tuple[list[EpisodicEdge], EpisodicNode]:
         """Process and save episode data to the graph.
 
@@ -1475,6 +1503,9 @@ class Graphiti:
         episode_uuids = [ep.uuid for ep in episodes]
 
         episodic_edges = build_episodic_edges(nodes, episode_uuids, now, node_episode_index_map)
+        if uuid_seed is not None:
+            for index, episodic_edge in enumerate(episodic_edges):
+                episodic_edge.uuid = seeded_uuid(uuid_seed, 'episodic_edge', index)
         for ep in episodes:
             ep.entity_edges = [edge.uuid for edge in entity_edges]
             if not self.store_raw_episode_content:
@@ -1977,6 +2008,9 @@ class Graphiti:
         new_episode_uuid: str | None = None,
         publish_fence: PublishFence | None = None,
         identity_properties: dict[str, list[str]] | None = None,
+        resolution_trace: 'ResolutionTrace | None' = None,
+        uuid_seed: str | None = None,
+        prompt_attributes: PromptAttributes = 'all',
     ) -> AddEpisodeResults:
         """
         Process an episode and update the graph.
@@ -2035,6 +2069,20 @@ class Graphiti:
         identity_properties : dict[str, list[str]] | None
             Optional. Map entity type names to attribute names that identify entities.
             Graphiti extracts these attributes before node resolution.
+        resolution_trace : ResolutionTrace | None
+            Optional. Receives what node resolution and edge resolution read: the context
+            episodes, the candidate pools (empty ones too), the exact-name and endpoint
+            lookups, and the edge candidates. Passing it does not change the result.
+            Incompatible with concurrent ingestion (ValueError).
+        uuid_seed : str | None
+            Optional. When set, the uuids of the new nodes and edges of this call derive from the
+            seed and from the position of each item in the extraction order. When None, the
+            uuids are random as before. Incompatible with concurrent ingestion (ValueError).
+        prompt_attributes : 'all' | 'declared'
+            Which stored node attributes the dedupe, attribute and summary prompts show. 'all'
+            (default) shows every stored property. 'declared' shows only the attributes that the
+            entity type model of the node declares, and none for a node without a model.
+            Incompatible with concurrent ingestion unless 'all' (ValueError).
 
         Returns
         -------
@@ -2071,6 +2119,8 @@ class Graphiti:
                 'publish_fence cannot be combined with saga or update_communities: '
                 'they write outside the publish transaction'
             )
+        if prompt_attributes not in ('all', 'declared'):
+            raise ValueError("prompt_attributes must be 'all' or 'declared'")
 
         start = time()
         now = utc_now()
@@ -2090,7 +2140,13 @@ class Graphiti:
 
         if self._concurrent_ingestion_enabled(group_id):
             # Fork seams are not supported with concurrent ingestion (fail-closed guard).
-            self._reject_fork_seams_for_concurrent_ingestion(new_episode_uuid, publish_fence)
+            self._reject_fork_seams_for_concurrent_ingestion(
+                new_episode_uuid,
+                publish_fence,
+                resolution_trace,
+                uuid_seed,
+                prompt_attributes if prompt_attributes != 'all' else None,
+            )
             if update_communities:
                 raise ValueError(
                     'update_communities=True has no support in concurrent ingestion. '
@@ -2146,6 +2202,8 @@ class Graphiti:
                 # The context episodes actually used (the parameter above is only the caller's
                 # request), reported to the publish fence.
                 fence_previous_episode_uuids = [ep.uuid for ep in previous_episodes]
+                if resolution_trace is not None:
+                    resolution_trace.record_context_episodes(previous_episodes)
 
                 # Get or create episode
                 if uuid is not None:
@@ -2190,6 +2248,11 @@ class Graphiti:
                     custom_extraction_instructions,
                     clients=clients,
                 )
+                if uuid_seed is not None:
+                    # Seeded uuids follow the extraction order, not the order of task completion.
+                    reseed_extraction(
+                        uuid_seed, extracted_nodes, precomputed_edges, node_episode_index_map
+                    )
 
                 # Hook kwargs are forwarded only when the corresponding hook is
                 # configured; identity_properties is always passed, as upstream does.
@@ -2203,6 +2266,15 @@ class Graphiti:
                     identity_kwargs['node_pre_resolution_hook'] = self.node_pre_resolution_hook
                     identity_kwargs['node_pre_resolution_edges'] = precomputed_edges
                 identity_kwargs['identity_properties'] = identity_properties
+
+                # The seam kwargs are forwarded only when they are set, so the default path
+                # makes the calls of today.
+                trace_kwargs: dict[str, Any] = (
+                    {'trace': resolution_trace} if resolution_trace is not None else {}
+                )
+                policy_kwargs: dict[str, Any] = (
+                    {'prompt_attributes': prompt_attributes} if prompt_attributes != 'all' else {}
+                )
 
                 if identity_properties:
                     identity_nodes = [
@@ -2220,6 +2292,7 @@ class Graphiti:
                         previous_episodes,
                         entity_types,
                         validate_shape=False,
+                        **policy_kwargs,
                     )
 
                 nodes, uuid_map, _ = await resolve_extracted_nodes(
@@ -2229,6 +2302,8 @@ class Graphiti:
                     previous_episodes,
                     entity_types,
                     **identity_kwargs,
+                    **trace_kwargs,
+                    **policy_kwargs,
                 )
 
                 # Resolve edges, carrying edges already produced by the combined
@@ -2252,6 +2327,9 @@ class Graphiti:
                     precomputed_edges=precomputed_edges,
                     identity_properties=identity_properties,
                     clients=clients,
+                    **trace_kwargs,
+                    **policy_kwargs,
+                    **_kwargs_if(uuid_seed is not None, uuid_seed=uuid_seed),
                 )
 
                 entity_edges = resolved_edges + invalidated_edges
@@ -2265,6 +2343,7 @@ class Graphiti:
                     previous_episodes,
                     entity_types,
                     edges=new_edges,
+                    **policy_kwargs,
                 )
 
                 # Process and save episode data (including saga association if provided)
@@ -2278,6 +2357,7 @@ class Graphiti:
                     saga_previous_episode_uuid,
                     node_episode_index_map,
                     clients=clients,
+                    **_kwargs_if(uuid_seed is not None, uuid_seed=uuid_seed),
                     **(
                         {}
                         if publish_fence is None
