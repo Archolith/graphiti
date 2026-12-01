@@ -28,6 +28,7 @@ from graphiti_core.driver.driver import (
     GraphProvider,
 )
 from graphiti_core.edges import EntityEdge, get_entity_edge_from_record
+from graphiti_core.fulltext_ranking import active_fulltext_ranking, fulltext_ranking_key
 from graphiti_core.graph_queries import (
     get_nodes_query,
     get_relationships_query,
@@ -180,6 +181,32 @@ async def get_communities_by_nodes(
 
 
 async def edge_fulltext_search(
+    driver: GraphDriver,
+    query: str,
+    search_filter: SearchFilters,
+    group_ids: list[str] | None = None,
+    limit=RELEVANT_SCHEMA_LIMIT,
+) -> list[EntityEdge]:
+    hook = active_fulltext_ranking()
+    if hook is None:
+        return await _edge_fulltext_search_live(driver, query, search_filter, group_ids, limit)
+    key = fulltext_ranking_key('edge', query, search_filter, group_ids, limit)
+    served = hook.ranking('edge', key)
+    if served is None:
+        found = await _edge_fulltext_search_live(driver, query, search_filter, group_ids, limit)
+        hook.observed('edge', key, [item.uuid for item in found])
+        return found
+    uuids = list(served)
+    by_uuid = (
+        {item.uuid: item for item in await EntityEdge.get_by_uuids(driver, uuids)} if uuids else {}
+    )
+    missing = [uuid for uuid in uuids if uuid not in by_uuid]
+    if missing:
+        hook.unavailable('edge', key, missing)
+    return [by_uuid[uuid] for uuid in uuids if uuid in by_uuid]
+
+
+async def _edge_fulltext_search_live(
     driver: GraphDriver,
     query: str,
     search_filter: SearchFilters,
@@ -514,6 +541,32 @@ async def edge_bfs_search(
 
 
 async def node_fulltext_search(
+    driver: GraphDriver,
+    query: str,
+    search_filter: SearchFilters,
+    group_ids: list[str] | None = None,
+    limit=RELEVANT_SCHEMA_LIMIT,
+) -> list[EntityNode]:
+    hook = active_fulltext_ranking()
+    if hook is None:
+        return await _node_fulltext_search_live(driver, query, search_filter, group_ids, limit)
+    key = fulltext_ranking_key('node', query, search_filter, group_ids, limit)
+    served = hook.ranking('node', key)
+    if served is None:
+        found = await _node_fulltext_search_live(driver, query, search_filter, group_ids, limit)
+        hook.observed('node', key, [item.uuid for item in found])
+        return found
+    uuids = list(served)
+    by_uuid = (
+        {item.uuid: item for item in await EntityNode.get_by_uuids(driver, uuids)} if uuids else {}
+    )
+    missing = [uuid for uuid in uuids if uuid not in by_uuid]
+    if missing:
+        hook.unavailable('node', key, missing)
+    return [by_uuid[uuid] for uuid in uuids if uuid in by_uuid]
+
+
+async def _node_fulltext_search_live(
     driver: GraphDriver,
     query: str,
     search_filter: SearchFilters,
