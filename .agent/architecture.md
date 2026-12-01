@@ -662,6 +662,8 @@ attributes, the menhir#251 self-copy filter and temporal invalidation with both 
 - `ranking` returns uuids: the search does not run. The items are read with `get_by_uuids` and
   returned in the served order. Served uuids that are not in the graph go to
   `unavailable(lane, key, missing)`, which may raise.
+- The live search runs with the hook unbound. A driver `search_interface` that delegates back to
+  the same function (Menhir's runs the stock query that way) is therefore recorded once.
 
 The key (`fulltext_ranking_key`) names the lane, query, group ids, limit and search filter.
 The reason: BM25 scores use statistics over the whole fulltext index, so other groups' documents and

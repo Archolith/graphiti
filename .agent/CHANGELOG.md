@@ -5,7 +5,9 @@
 - `fulltext_ranking.py` (new): a `FulltextRanking` hook on a ContextVar records the ranked uuids of
   the BM25 node and edge lanes, or serves them in place of the search (`get_by_uuids`, served order,
   missing uuids reported to `unavailable`). BM25 statistics span the whole index, so a replay into
-  another database ranks near-ties differently without it. No hook bound: no change.
+  another database ranks near-ties differently without it. No hook bound: no change. The live search
+  runs with the hook unbound, so a search interface that calls the function again (Menhir's does)
+  records once.
 - `search/search_utils.py`: `node_fulltext_search` and `edge_fulltext_search` consult the hook; the
   former bodies are `_node_fulltext_search_live` and `_edge_fulltext_search_live`.
 - Tests: `tests/test_fulltext_ranking.py`, added to the compatibility workflow.
