@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from uuid import NAMESPACE_URL, uuid5
 
 from graphiti_core.edges import EntityEdge
@@ -37,14 +37,19 @@ def reseed_extraction(
     node_episode_index_map: dict[str, list[int]] | None = None,
     node_kind: str = 'node',
     edge_kind: str = 'edge',
+    preserve: Collection[str] = (),
 ) -> dict[str, str]:
     """Replace the uuids of freshly extracted nodes and edges with seeded uuids, in list order.
 
     Changes the objects in place. The edge endpoints and the keys of `node_episode_index_map`
-    follow the new node uuids. Returns the map from old to new node uuid.
+    follow the new node uuids. A node whose uuid is in `preserve` keeps it, and its index is
+    still used up, so the uuids of the other nodes are the same as without `preserve`.
+    Returns the map from old to new node uuid; preserved nodes are not in it.
     """
     node_map: dict[str, str] = {}
     for index, node in enumerate(nodes):
+        if node.uuid in preserve:
+            continue
         new_uuid = seeded_uuid(seed, node_kind, index)
         node_map[node.uuid] = new_uuid
         node.uuid = new_uuid

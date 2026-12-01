@@ -225,8 +225,17 @@ async def test_unknown_prompt_attributes_policy_is_rejected():
         await call_add_episode(graphiti, prompt_attributes='everything')
 
 
-def stub_pipeline(monkeypatch, graphiti: Graphiti, driver: Mock, previous: list[EpisodicNode]):
-    """Replace every I/O stage of add_episode. Returns the record of what each stage got."""
+def stub_pipeline(
+    monkeypatch,
+    graphiti: Graphiti,
+    driver: Mock,
+    previous: list[EpisodicNode],
+    middle_uuid: str | None = None,
+):
+    """Replace every I/O stage of add_episode. Returns the record of what each stage got.
+
+    `middle_uuid` gives the second extracted node that uuid, as an extraction hook that binds a
+    reserved identity would."""
     record: dict[str, Any] = {}
     clients = graphiti.clients
 
@@ -236,6 +245,8 @@ def stub_pipeline(monkeypatch, graphiti: Graphiti, driver: Mock, previous: list[
 
     def extraction(episode, *_args, **_kwargs):
         nodes = [EntityNode(name=name, group_id=GROUP, labels=['Entity']) for name in 'ABC']
+        if middle_uuid is not None:
+            nodes[1].uuid = middle_uuid
         edges = [
             EntityEdge(
                 group_id=GROUP,
@@ -360,6 +371,50 @@ async def test_uuid_seed_gives_the_same_uuids_twice_and_none_gives_random(monkey
         for uuid, _ in record['extracted_nodes']:
             assert UUID(uuid).version == 4
     assert plain_a['extracted_nodes'] != plain_b['extracted_nodes']
+
+
+async def test_uuid_seed_preserve_keeps_a_reserved_uuid_and_the_other_seeded_uuids(monkeypatch):
+    runs = []
+    for preserve in (None, {'reserved-self'}, {'reserved-self'}):
+        graphiti, driver = make_graphiti()
+        record = stub_pipeline(monkeypatch, graphiti, driver, [], middle_uuid='reserved-self')
+        await call_add_episode(graphiti, uuid_seed='seed-1', uuid_seed_preserve=preserve)
+        runs.append(record)
+
+    unpreserved, first, second = runs
+    assert first['extracted_nodes'] == second['extracted_nodes']
+    assert first['edges'] == second['edges']
+    assert [u for u, _ in unpreserved['extracted_nodes']][1] == seeded_uuid('seed-1', 'node', 1)
+
+    node_uuids = [uuid for uuid, _ in first['extracted_nodes']]
+    assert node_uuids == [
+        seeded_uuid('seed-1', 'node', 0),
+        'reserved-self',
+        seeded_uuid('seed-1', 'node', 2),
+    ]
+    assert [(s, t) for _, s, t in first['edges']] == [
+        (node_uuids[0], 'reserved-self'),
+        ('reserved-self', node_uuids[2]),
+    ]
+    assert [u for u, _, _ in first['edges']] == [u for u, _, _ in unpreserved['edges']]
+    assert sorted(first['node_index_map']) == sorted(node_uuids)
+
+
+async def test_uuid_seed_preserve_needs_a_seed():
+    graphiti, _ = make_graphiti()
+    with pytest.raises(ValueError, match='uuid_seed_preserve needs uuid_seed'):
+        await call_add_episode(graphiti, uuid_seed_preserve={'x'})
+
+
+def test_reseed_preserve_does_not_move_the_other_uuids():
+    def build():
+        return [EntityNode(uuid=old, name=old, group_id=GROUP) for old in ('a', 'keep', 'c')]
+
+    plain, kept = build(), build()
+    reseed_extraction('s', plain)
+    node_map = reseed_extraction('s', kept, preserve={'keep', 'absent'})
+    assert [n.uuid for n in kept] == [plain[0].uuid, 'keep', plain[2].uuid]
+    assert 'keep' not in node_map
 
 
 def test_seeded_uuids_follow_input_order_not_the_old_uuids():

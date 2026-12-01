@@ -16,7 +16,7 @@ limitations under the License.
 
 import json
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from time import time
 from typing import TYPE_CHECKING, Any
@@ -2011,6 +2011,7 @@ class Graphiti:
         resolution_trace: 'ResolutionTrace | None' = None,
         uuid_seed: str | None = None,
         prompt_attributes: PromptAttributes = 'all',
+        uuid_seed_preserve: Collection[str] | None = None,
     ) -> AddEpisodeResults:
         """
         Process an episode and update the graph.
@@ -2083,6 +2084,11 @@ class Graphiti:
             (default) shows every stored property. 'declared' shows only the attributes that the
             entity type model of the node declares, and none for a node without a model.
             Incompatible with concurrent ingestion unless 'all' (ValueError).
+        uuid_seed_preserve : Collection[str] | None
+            Optional, only with ``uuid_seed`` (ValueError otherwise). An extracted node whose uuid
+            is in this set keeps it instead of getting a seeded uuid; its position is still
+            counted, so the other seeded uuids do not move. For uuids that an extraction hook
+            assigned on purpose, such as a reserved identity, so that seeding does not undo them.
 
         Returns
         -------
@@ -2121,6 +2127,8 @@ class Graphiti:
             )
         if prompt_attributes not in ('all', 'declared'):
             raise ValueError("prompt_attributes must be 'all' or 'declared'")
+        if uuid_seed_preserve is not None and uuid_seed is None:
+            raise ValueError('uuid_seed_preserve needs uuid_seed')
 
         start = time()
         now = utc_now()
@@ -2251,7 +2259,11 @@ class Graphiti:
                 if uuid_seed is not None:
                     # Seeded uuids follow the extraction order, not the order of task completion.
                     reseed_extraction(
-                        uuid_seed, extracted_nodes, precomputed_edges, node_episode_index_map
+                        uuid_seed,
+                        extracted_nodes,
+                        precomputed_edges,
+                        node_episode_index_map,
+                        preserve=uuid_seed_preserve or (),
                     )
 
                 # Hook kwargs are forwarded only when the corresponding hook is
