@@ -669,7 +669,10 @@ class EntityNode(Node):
             AND n.name IN $names
             RETURN
             """
-            + get_entity_node_return_query(driver.provider),
+            + get_entity_node_return_query(driver.provider)
+            + """
+            ORDER BY n.uuid ASC
+            """,
             names=unique_names,
             group_ids=unique_group_ids,
             routing_='r',
@@ -733,6 +736,7 @@ class EntityNode(Node):
             """
             + get_entity_node_return_query(driver.provider)
             + """
+            ORDER BY n.uuid ASC
             LIMIT $limit
             """
         )

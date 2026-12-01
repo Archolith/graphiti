@@ -767,6 +767,8 @@ async def resolve_extracted_edges(
         missing_nodes = await EntityNode.get_by_uuids(
             driver, list(referenced_node_uuids), group_id=edge_group_id
         )
+        if trace is not None:
+            trace.record_endpoint_lookup(sorted(referenced_node_uuids), list(missing_nodes))
         for node in missing_nodes:
             uuid_entity_map[node.uuid] = node
 
