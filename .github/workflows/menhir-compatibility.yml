@@ -68,6 +68,7 @@ jobs:
             tests/utils/maintenance/test_batch_edge_dedupe.py \
             tests/utils/maintenance/test_batch_edge_dedupe_review_fixes.py \
             tests/prompts/test_legacy_prompt_compatibility.py \
-            tests/utils/search/test_default_group_scope.py \n            tests/test_fulltext_ranking.py
+            tests/utils/search/test_default_group_scope.py \
+            tests/test_fulltext_ranking.py
       - name: Build distributable
         run: python -m build
