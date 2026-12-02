@@ -651,6 +651,26 @@ attributes, the menhir#251 self-copy filter and temporal invalidation with both 
 - Concurrent ingestion's commit repair (`ingestion/phases.py`) decides per edge, without batching
   or the prefilter.
 
+## Fulltext Ranking Replay (native, fork; Menhir policy divergence, menhir#469)
+
+`graphiti_core/fulltext_ranking.py` binds a `FulltextRanking` hook on a ContextVar.
+`node_fulltext_search` and `edge_fulltext_search` (the BM25 lanes of `search()`) consult it:
+
+- No hook: the search runs as before.
+- `ranking(lane, key)` returns None: the search runs, and `observed(lane, key, uuids)` gets the
+  uuids it returned, best first.
+- `ranking` returns uuids: the search does not run. The items are read with `get_by_uuids` and
+  returned in the served order. Served uuids that are not in the graph go to
+  `unavailable(lane, key, missing)`, which may raise.
+- The live search runs with the hook unbound. A driver `search_interface` that delegates back to
+  the same function (Menhir's runs the stock query that way) is therefore recorded once.
+
+The key (`fulltext_ranking_key`) names the lane, query, group ids, limit and search filter.
+The reason: BM25 scores use statistics over the whole fulltext index, so other groups' documents and
+deleted documents that are not merged away change near-tie rankings. A replay into another
+database must use the source's ranking. The cosine lanes compare stored vectors only and are not
+hooked; neither are the episode and community fulltext lanes, which ingestion does not use.
+
 ## Fork / Upstream Topology
 
 - Canonical clone: `Archolith/graphiti` (`origin`), stays on `main`.
