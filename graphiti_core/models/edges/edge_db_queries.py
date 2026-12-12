@@ -70,6 +70,25 @@ _NEO4J_KEEP_STORED_EXPIRY = """
 """
 
 
+# FalkorDB serializes writes per graph. Capture the two old values inside the same command,
+# before replacing the map. The driver serializes datetimes to comparable UTC ISO strings.
+# Only an expired edge constrains invalid_at: a live edge's planned end can still change.
+_FALKOR_KEEP_STORED_EXPIRY = """
+                WITH {rel}{carry}, {rel}.expired_at AS stored_expired_at,
+                     {rel}.invalid_at AS stored_invalid_at
+                SET {rel} = {row}
+                SET {rel}.fact_embedding = vecf32({row}.fact_embedding),
+                    {rel}.expired_at = CASE
+                        WHEN stored_expired_at IS NOT NULL
+                             AND ({row}.expired_at IS NULL OR stored_expired_at < {row}.expired_at)
+                        THEN stored_expired_at ELSE {row}.expired_at END,
+                    {rel}.invalid_at = CASE
+                        WHEN stored_expired_at IS NOT NULL AND stored_invalid_at IS NOT NULL
+                             AND ({row}.invalid_at IS NULL OR stored_invalid_at < {row}.invalid_at)
+                        THEN stored_invalid_at ELSE {row}.invalid_at END
+"""
+
+
 # Archolith fork (menhir#261): the save of an edge loaded from the store. After the endpoints
 # match, every stored copy of its uuid is locked; when none is left, another writer deleted the
 # edge and the row is skipped, so a stale save never recreates it. A delete that commits
@@ -92,14 +111,15 @@ def get_entity_edge_save_query(
     save skips it when another writer has deleted it (menhir#261)."""
     match provider:
         case GraphProvider.FALKORDB:
-            return """
+            return (
+                """
                 MATCH (source:Entity {uuid: $edge_data.source_uuid})
                 MATCH (target:Entity {uuid: $edge_data.target_uuid})
                 MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
-                SET e = $edge_data
-                SET e.fact_embedding = vecf32($edge_data.fact_embedding)
-                RETURN e.uuid AS uuid
-            """
+                """
+                + _FALKOR_KEEP_STORED_EXPIRY.format(rel='e', row='$edge_data', carry='')
+                + 'RETURN e.uuid AS uuid'
+            )
         case GraphProvider.NEPTUNE:
             return """
                 MATCH (source:Entity {uuid: $edge_data.source_uuid})
@@ -164,16 +184,16 @@ def get_entity_edge_save_bulk_query(
     the store, skipped when another writer has deleted it (menhir#261)."""
     match provider:
         case GraphProvider.FALKORDB:
-            return """
+            return (
+                """
                 UNWIND $entity_edges AS edge
                 MATCH (source:Entity {uuid: edge.source_node_uuid})
                 MATCH (target:Entity {uuid: edge.target_node_uuid})
                 MERGE (source)-[r:RELATES_TO {uuid: edge.uuid}]->(target)
-                SET r = edge
-                SET r.fact_embedding = vecf32(edge.fact_embedding)
-                WITH r, edge
-                RETURN edge.uuid AS uuid
-            """
+                """
+                + _FALKOR_KEEP_STORED_EXPIRY.format(rel='r', row='edge', carry=', edge')
+                + 'RETURN edge.uuid AS uuid'
+            )
         case GraphProvider.NEPTUNE:
             return """
                 UNWIND $entity_edges AS edge
