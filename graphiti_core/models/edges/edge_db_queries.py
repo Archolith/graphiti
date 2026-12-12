@@ -89,6 +89,37 @@ _FALKOR_KEEP_STORED_EXPIRY = """
 """
 
 
+def _falkor_edge_save(*, bulk: bool, stored: bool, mixed: bool = False) -> str:
+    """Only a new edge may create a relationship. Match loaded edges in the same write."""
+    row = 'edge' if bulk else '$edge_data'
+    rel = 'r' if bulk else 'e'
+    key = 'node_uuid' if bulk else 'uuid'
+    action = 'MATCH' if stored else 'MERGE'
+    guard = ''
+    if mixed:
+        # Keep the existence check and all writes in a single Falkor command.
+        guard = """
+        OPTIONAL MATCH (source)-[existing:RELATES_TO {uuid: edge.uuid}]->(target)
+        WITH source, target, edge, existing
+        WHERE existing IS NOT NULL OR NOT (edge.uuid IN $loaded_uuids)
+        """
+    unwind = 'UNWIND $entity_edges AS edge' if bulk else ''
+    keep = _FALKOR_KEEP_STORED_EXPIRY.format(rel=rel, row=row, carry=', edge' if bulk else '')
+    return f"""
+        {unwind}
+        MATCH (source:Entity {{uuid: {row}.source_{key}}})
+        MATCH (target:Entity {{uuid: {row}.target_{key}}})
+        {guard}
+        {action} (source)-[{rel}:RELATES_TO {{uuid: {row}.uuid}}]->(target)
+        {keep}
+        RETURN {rel}.uuid AS uuid, {rel}.expired_at AS expired_at, {rel}.invalid_at AS invalid_at
+    """
+
+
+def get_falkor_mixed_edge_save_query() -> str:
+    return _falkor_edge_save(bulk=True, stored=False, mixed=True)
+
+
 # Archolith fork (menhir#261): the save of an edge loaded from the store. After the endpoints
 # match, every stored copy of its uuid is locked; when none is left, another writer deleted the
 # edge and the row is skipped, so a stale save never recreates it. A delete that commits
@@ -107,19 +138,11 @@ _NEO4J_UNLOCK_STORED_COPIES = """
 def get_entity_edge_save_query(
     provider: GraphProvider, has_aoss: bool = False, stored: bool = False
 ) -> str:
-    """Save one entity edge. ``stored`` (Neo4j only): the edge was loaded from the store, so the
+    """Save one entity edge. ``stored`` (Neo4j and FalkorDB): the edge was loaded from the store, so the
     save skips it when another writer has deleted it (menhir#261)."""
     match provider:
         case GraphProvider.FALKORDB:
-            return (
-                """
-                MATCH (source:Entity {uuid: $edge_data.source_uuid})
-                MATCH (target:Entity {uuid: $edge_data.target_uuid})
-                MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
-                """
-                + _FALKOR_KEEP_STORED_EXPIRY.format(rel='e', row='$edge_data', carry='')
-                + 'RETURN e.uuid AS uuid'
-            )
+            return _falkor_edge_save(bulk=False, stored=stored)
         case GraphProvider.NEPTUNE:
             return """
                 MATCH (source:Entity {uuid: $edge_data.source_uuid})
@@ -180,20 +203,11 @@ def get_entity_edge_save_query(
 def get_entity_edge_save_bulk_query(
     provider: GraphProvider, has_aoss: bool = False, stored: bool = False
 ) -> str:
-    """Save a batch of entity edges. ``stored`` (Neo4j only): every row is an edge loaded from
+    """Save a batch of entity edges. ``stored`` (Neo4j and FalkorDB): every row is an edge loaded from
     the store, skipped when another writer has deleted it (menhir#261)."""
     match provider:
         case GraphProvider.FALKORDB:
-            return (
-                """
-                UNWIND $entity_edges AS edge
-                MATCH (source:Entity {uuid: edge.source_node_uuid})
-                MATCH (target:Entity {uuid: edge.target_node_uuid})
-                MERGE (source)-[r:RELATES_TO {uuid: edge.uuid}]->(target)
-                """
-                + _FALKOR_KEEP_STORED_EXPIRY.format(rel='r', row='edge', carry=', edge')
-                + 'RETURN edge.uuid AS uuid'
-            )
+            return _falkor_edge_save(bulk=True, stored=stored)
         case GraphProvider.NEPTUNE:
             return """
                 UNWIND $entity_edges AS edge

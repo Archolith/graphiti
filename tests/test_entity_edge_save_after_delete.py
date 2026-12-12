@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from graphiti_core.driver.driver import GraphProvider
+from graphiti_core.driver.falkordb.operations.entity_edge_ops import FalkorEntityEdgeOperations
 from graphiti_core.driver.neo4j.operations.entity_edge_ops import Neo4jEntityEdgeOperations
 from graphiti_core.driver.record_parsers import entity_edge_from_record
 from graphiti_core.edges import (
@@ -131,7 +132,7 @@ def test_default_neo4j_query_has_no_stored_copy_lock(builder, has_aoss) -> None:
     assert default != builder(GraphProvider.NEO4J, has_aoss=has_aoss, stored=True)
 
 
-@pytest.mark.parametrize('provider', [GraphProvider.FALKORDB, GraphProvider.NEPTUNE])
+@pytest.mark.parametrize('provider', [GraphProvider.RELATE, GraphProvider.NEPTUNE])
 @pytest.mark.parametrize(
     'builder', [get_entity_edge_save_query, get_entity_edge_save_bulk_query], ids=['single', 'bulk']
 )
@@ -343,3 +344,58 @@ async def test_ops_save_bulk_routes_through_row_split() -> None:
     queries = [c.args[0] for c in executor.execute_query.call_args_list]
     assert queries == [PLAIN, STORED]
     assert _uuids(executor.execute_query.call_args_list[1].kwargs['entity_edges']) == ['old']
+
+
+@pytest.mark.asyncio
+async def test_save_bulk_mixed_fresh_loaded_edges():
+    """Test save_bulk with mixed fresh and loaded edges"""
+    driver = _driver()
+    driver.provider = GraphProvider.FALKORDB
+    edges = [
+        _edge('x', loaded=False),  # fresh edge x
+        _edge('x', loaded=True),  # loaded edge x
+        _edge('y', loaded=False),  # fresh edge y
+    ]
+
+    operations = FalkorEntityEdgeOperations()
+    driver.execute_query.return_value = (
+        [{'uuid': 'x', 'expired_at': NOW.isoformat(), 'invalid_at': NOW.isoformat()}],
+        [],
+        None,
+    )
+    await operations.save_bulk(driver, edges)
+    assert driver.execute_query.await_args.kwargs['loaded_uuids'] == ['x']
+
+    assert driver.execute_query.await_count == 1
+
+    query = driver.execute_query.await_args.args[0]
+
+    assert 'OPTIONAL MATCH' in query
+    assert 'MERGE' in query
+    assert '$loaded_uuids' in query
+
+    assert query.index('OPTIONAL MATCH') < query.index('MERGE')
+    for edge in edges[:2]:
+        assert edge.expired_at == edge.invalid_at == NOW
+    assert edges[2].expired_at is edges[2].invalid_at is None
+
+
+@pytest.mark.asyncio
+async def test_save_bulk_loaded_only_edges():
+    """Test save_bulk with only loaded edges"""
+    driver = _driver()
+    driver.provider = GraphProvider.FALKORDB
+    edges = [
+        _edge('x', loaded=True),  # loaded edge x
+        _edge('y', loaded=True),  # loaded edge y
+    ]
+
+    operations = FalkorEntityEdgeOperations()
+    await operations.save_bulk(driver, edges)
+
+    assert driver.execute_query.await_count == 1
+
+    query = driver.execute_query.await_args.args[0]
+
+    assert 'MATCH (source)-[' in query
+    assert 'MERGE' not in query

@@ -13,13 +13,10 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-Neutral typed extension hook that runs inside the publish transaction.
+Provider-neutral hooks around episode writes.
 
-``add_episode`` persists an episode and everything derived from it in one managed
-transaction. A caller passes a :class:`PublishFence` to ``add_episode`` to run its own
-statements in that same transaction, before and after the graph writes. The fence is
-policy-free: it receives the open transaction and the identifiers involved and decides
-for itself what to read, write or veto. No module-global state is involved.
+The caller owns publication policy. Both hooks receive the same session or
+transaction as the graph writes. No module-global state is involved.
 """
 
 from collections.abc import Sequence
@@ -28,18 +25,18 @@ from typing import Any, Protocol, runtime_checkable
 
 @runtime_checkable
 class PublishFence(Protocol):
-    """Protocol for callers that run statements inside the publish transaction.
+    """Run checks and statements before and after the graph writes.
 
-    Both methods run inside the single publish transaction, on the same ``tx`` the graph
-    writes use. An exception raised by either method propagates unchanged and rolls the
-    whole transaction back, so nothing of the episode is persisted. A managed transaction
-    can be retried by the driver after a transient error, so both methods must be
-    idempotent: a second run against a fresh transaction must give the same result.
+    Exceptions propagate. Neo4j rolls back its managed transaction and may retry
+    transient failures, so both hooks must be idempotent. Native FalkorDB sessions
+    issue separate commands. A before-write veto prevents the graph writes, but
+    an after-write failure cannot undo earlier commands. Callers needing atomic
+    publication must provide their own coordination and recovery on that path.
 
     - ``before_write``: runs after embeddings are generated and before the first save.
       ``previous_episode_uuids`` are the episodes the call actually retrieved as context.
     - ``after_write``: runs after the last save. ``entity_node_uuids`` and
-      ``entity_edge_uuids`` are the entity nodes and edges written by this call.
+      ``entity_edge_uuids`` identify the requested writes, including any skipped stale rows.
     """
 
     async def before_write(
