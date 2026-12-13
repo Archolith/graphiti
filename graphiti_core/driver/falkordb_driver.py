@@ -87,6 +87,25 @@ def _strip_nul_bytes(value: Any) -> Any:
     return value
 
 
+def _query_records(result: Any) -> tuple[list[dict[str, Any]], list[str], None]:
+    # Convert the result header to a list of strings
+    header = [h[1] for h in result.header]
+
+    # Convert FalkorDB's result format (list of lists) to the format expected by Graphiti (list of dicts)
+    records = []
+    for row in result.result_set:
+        record = {}
+        for i, field_name in enumerate(header):
+            if i < len(row):
+                record[field_name] = row[i]
+            else:
+                # If there are more fields in header than values in row, set to None
+                record[field_name] = None
+        records.append(record)
+
+    return records, header, None
+
+
 class FalkorDriverSession(GraphDriverSession):
     provider = GraphProvider.FALKORDB
 
@@ -127,8 +146,9 @@ class FalkorDriverSession(GraphDriverSession):
             params = dict(kwargs)
             params = convert_datetimes_to_strings(params)
             params = _strip_nul_bytes(params)
-            await self._query(str(query), params)
-        # Assuming `graph.query` is async (ideal); otherwise, wrap in executor
+            result = await self._query(str(query), params)
+            if result is not None and isinstance(result.header, list) and result.header:
+                return _query_records(result)
         return None
 
 
@@ -260,22 +280,7 @@ class FalkorDriver(GraphDriver):
             logger.error(f'Error executing FalkorDB query: {e}\n{cypher_query_}\n{params}')
             raise
 
-        # Convert the result header to a list of strings
-        header = [h[1] for h in result.header]
-
-        # Convert FalkorDB's result format (list of lists) to the format expected by Graphiti (list of dicts)
-        records = []
-        for row in result.result_set:
-            record = {}
-            for i, field_name in enumerate(header):
-                if i < len(row):
-                    record[field_name] = row[i]
-                else:
-                    # If there are more fields in header than values in row, set to None
-                    record[field_name] = None
-            records.append(record)
-
-        return records, header, None
+        return _query_records(result)
 
     def session(self, database: str | None = None) -> GraphDriverSession:
         return FalkorDriverSession(self._get_graph(database))

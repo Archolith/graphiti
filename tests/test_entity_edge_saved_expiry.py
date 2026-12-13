@@ -1,4 +1,4 @@
-"""Neo4j entity-edge saves report the expiry they kept onto the in-memory edges (menhir#259).
+"""Neo4j and FalkorDB entity-edge saves report the expiry they kept onto the in-memory edges (menhir#259).
 
 No database: results are faked with the shapes the drivers return.
 """
@@ -60,6 +60,11 @@ async def test_records_from_tuple() -> None:
     assert await entity_edge_save_records((recs, None, None)) == recs
 
 
+async def test_records_from_menhir_falkor_session() -> None:
+    records = [_rec()]
+    assert await entity_edge_save_records(SimpleNamespace(data=lambda: records)) == records
+
+
 async def test_records_from_async_data() -> None:
     recs = [_rec()]
     obj = SimpleNamespace(data=AsyncMock(return_value=recs))
@@ -73,8 +78,8 @@ async def test_records_async_data_non_list_is_empty() -> None:
 
 @pytest.mark.parametrize(
     'result',
-    [MagicMock(), None, SimpleNamespace(data=lambda: [_rec()]), ([],)[1:], 'x'],
-    ids=['magicmock', 'none', 'sync-data', 'empty-tuple', 'str'],
+    [MagicMock(), None, SimpleNamespace(data=lambda: None), ([],)[1:], 'x'],
+    ids=['magicmock', 'none', 'sync-no-rows', 'empty-tuple', 'str'],
 )
 async def test_records_unrecognised_shapes_are_empty(result) -> None:
     assert await entity_edge_save_records(result) == []
@@ -156,60 +161,65 @@ def test_copies_of_one_uuid_take_the_last_record() -> None:
 # ---------------------------------------------------------------- queries
 
 
-def test_neo4j_save_queries_return_the_stored_expiry() -> None:
+@pytest.mark.parametrize('provider', [GraphProvider.NEO4J, GraphProvider.FALKORDB])
+def test_save_queries_return_the_stored_expiry(provider) -> None:
     for q in (
-        get_entity_edge_save_query(GraphProvider.NEO4J),
-        get_entity_edge_save_bulk_query(GraphProvider.NEO4J),
+        get_entity_edge_save_query(provider),
+        get_entity_edge_save_bulk_query(provider),
     ):
         tail = q[q.rindex('RETURN') :]
         assert 'uuid' in tail and 'expired_at AS expired_at' in tail
         assert 'invalid_at AS invalid_at' in tail
 
 
-# ---------------------------------------------------------------- Neo4j ops
+# ---------------------------------------------------------------- Provider operations
 
 
 def _eager(*records):
     return SimpleNamespace(records=list(records), summary=None, keys=[])
 
 
-async def test_ops_save_executor_applies_returned_expiry() -> None:
+@pytest.mark.parametrize('ops', [Neo4jEntityEdgeOperations(), FalkorEntityEdgeOperations()])
+async def test_ops_save_executor_applies_returned_expiry(ops) -> None:
     edge = _edge()
     executor = MagicMock()
     executor.execute_query = AsyncMock(return_value=_eager(_rec()))
-    await Neo4jEntityEdgeOperations().save(executor, edge)
+    await ops.save(executor, edge)
     assert (edge.expired_at, edge.invalid_at) == (E, T1)
 
 
-async def test_ops_save_tx_applies_returned_expiry() -> None:
+@pytest.mark.parametrize('ops', [Neo4jEntityEdgeOperations(), FalkorEntityEdgeOperations()])
+async def test_ops_save_tx_applies_returned_expiry(ops) -> None:
     edge = _edge()
     tx = MagicMock()
     tx.run = AsyncMock(return_value=SimpleNamespace(data=AsyncMock(return_value=[_rec()])))
-    await Neo4jEntityEdgeOperations().save(MagicMock(), edge, tx=tx)
+    await ops.save(MagicMock(), edge, tx=tx)
     assert (edge.expired_at, edge.invalid_at) == (E, T1)
 
 
-async def test_ops_save_bulk_executor_applies_returned_expiry() -> None:
+@pytest.mark.parametrize('ops', [Neo4jEntityEdgeOperations(), FalkorEntityEdgeOperations()])
+async def test_ops_save_bulk_executor_applies_returned_expiry(ops) -> None:
     a, b, c = _edge('a'), _edge('b'), _edge('c')
     executor = MagicMock()
     executor.execute_query = AsyncMock(
         return_value=_eager(_rec('a'), _rec('b', expired_at=None, invalid_at=T2))
     )
-    await Neo4jEntityEdgeOperations().save_bulk(executor, [a, b, c])
+    await ops.save_bulk(executor, [a, b, c])
     assert (a.expired_at, a.invalid_at) == (E, T1)
     assert (b.expired_at, b.invalid_at) == (None, T2)
     assert (c.expired_at, c.invalid_at) == (None, None)
 
 
-async def test_ops_save_bulk_tx_applies_returned_expiry() -> None:
+@pytest.mark.parametrize('ops', [Neo4jEntityEdgeOperations(), FalkorEntityEdgeOperations()])
+async def test_ops_save_bulk_tx_applies_returned_expiry(ops) -> None:
     a = _edge('a')
     tx = MagicMock()
     tx.run = AsyncMock(return_value=SimpleNamespace(data=AsyncMock(return_value=[_rec('a')])))
-    await Neo4jEntityEdgeOperations().save_bulk(MagicMock(), [a], tx=tx)
+    await ops.save_bulk(MagicMock(), [a], tx=tx)
     assert (a.expired_at, a.invalid_at) == (E, T1)
 
 
-# ---------------------------------------------------------------- FalkorDB unaffected
+# ---------------------------------------------------------------- Unrecognized results
 
 
 async def test_falkor_save_and_bulk_do_not_raise_on_magicmock_result() -> None:

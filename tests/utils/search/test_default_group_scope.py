@@ -76,3 +76,21 @@ def test_lucene_group_clause_omitted_when_default_group_present(build):
     assert build('redis', ['', 'other']) == '(redis)'
     assert build('redis', ['other']) == 'group_id:"other" AND (redis)'
     assert build('redis', None) == '(redis)'
+
+
+@pytest.mark.parametrize('group_ids', [[''], ['', 'other'], ['other']])
+@pytest.mark.parametrize('kind', ['edge', 'node', 'episode', 'community'])
+async def test_falkor_group_scope_is_enforced_before_limit(kind, group_ids):
+    from unittest.mock import AsyncMock
+
+    from graphiti_core.driver.falkordb.operations.search_ops import FalkorSearchOperations
+
+    executor = MagicMock()
+    executor.execute_query = AsyncMock(return_value=([], [], None))
+    search = getattr(FalkorSearchOperations(), f'{kind}_fulltext_search')
+    kwargs = {} if kind == 'community' else {'search_filter': SearchFilters()}
+    await search(executor, 'redis', group_ids=group_ids, **kwargs)
+    call = executor.execute_query.await_args
+    assert call.kwargs['group_ids'] == group_ids
+    assert ('@group_id:' in call.kwargs['query']) == ('' not in group_ids)
+    assert call.args[0].index('.group_id IN $group_ids') < call.args[0].index('LIMIT')
