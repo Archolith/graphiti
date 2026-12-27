@@ -70,6 +70,56 @@ _NEO4J_KEEP_STORED_EXPIRY = """
 """
 
 
+# FalkorDB serializes writes per graph. Capture the two old values inside the same command,
+# before replacing the map. The driver serializes datetimes to comparable UTC ISO strings.
+# Only an expired edge constrains invalid_at: a live edge's planned end can still change.
+_FALKOR_KEEP_STORED_EXPIRY = """
+                WITH {rel}{carry}, {rel}.expired_at AS stored_expired_at,
+                     {rel}.invalid_at AS stored_invalid_at
+                SET {rel} = {row}
+                SET {rel}.fact_embedding = vecf32({row}.fact_embedding),
+                    {rel}.expired_at = CASE
+                        WHEN stored_expired_at IS NOT NULL
+                             AND ({row}.expired_at IS NULL OR stored_expired_at < {row}.expired_at)
+                        THEN stored_expired_at ELSE {row}.expired_at END,
+                    {rel}.invalid_at = CASE
+                        WHEN stored_expired_at IS NOT NULL AND stored_invalid_at IS NOT NULL
+                             AND ({row}.invalid_at IS NULL OR stored_invalid_at < {row}.invalid_at)
+                        THEN stored_invalid_at ELSE {row}.invalid_at END
+"""
+
+
+def _falkor_edge_save(*, bulk: bool, stored: bool, mixed: bool = False) -> str:
+    """Only a new edge may create a relationship. Match loaded edges in the same write."""
+    row = 'edge' if bulk else '$edge_data'
+    rel = 'r' if bulk else 'e'
+    key = 'node_uuid' if bulk else 'uuid'
+    action = 'MATCH' if stored else 'MERGE'
+    guard = ''
+    if mixed:
+        # Keep the existence check and all writes in a single Falkor command.
+        guard = """
+        OPTIONAL MATCH (source)-[existing:RELATES_TO {uuid: edge.uuid}]->(target)
+        WITH source, target, edge, existing
+        WHERE existing IS NOT NULL OR NOT (edge.uuid IN $loaded_uuids)
+        """
+    unwind = 'UNWIND $entity_edges AS edge' if bulk else ''
+    keep = _FALKOR_KEEP_STORED_EXPIRY.format(rel=rel, row=row, carry=', edge' if bulk else '')
+    return f"""
+        {unwind}
+        MATCH (source:Entity {{uuid: {row}.source_{key}}})
+        MATCH (target:Entity {{uuid: {row}.target_{key}}})
+        {guard}
+        {action} (source)-[{rel}:RELATES_TO {{uuid: {row}.uuid}}]->(target)
+        {keep}
+        RETURN {rel}.uuid AS uuid, {rel}.expired_at AS expired_at, {rel}.invalid_at AS invalid_at
+    """
+
+
+def get_falkor_mixed_edge_save_query() -> str:
+    return _falkor_edge_save(bulk=True, stored=False, mixed=True)
+
+
 # Archolith fork (menhir#261): the save of an edge loaded from the store. After the endpoints
 # match, every stored copy of its uuid is locked; when none is left, another writer deleted the
 # edge and the row is skipped, so a stale save never recreates it. A delete that commits
@@ -88,18 +138,11 @@ _NEO4J_UNLOCK_STORED_COPIES = """
 def get_entity_edge_save_query(
     provider: GraphProvider, has_aoss: bool = False, stored: bool = False
 ) -> str:
-    """Save one entity edge. ``stored`` (Neo4j only): the edge was loaded from the store, so the
+    """Save one entity edge. ``stored`` (Neo4j and FalkorDB): the edge was loaded from the store, so the
     save skips it when another writer has deleted it (menhir#261)."""
     match provider:
         case GraphProvider.FALKORDB:
-            return """
-                MATCH (source:Entity {uuid: $edge_data.source_uuid})
-                MATCH (target:Entity {uuid: $edge_data.target_uuid})
-                MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
-                SET e = $edge_data
-                SET e.fact_embedding = vecf32($edge_data.fact_embedding)
-                RETURN e.uuid AS uuid
-            """
+            return _falkor_edge_save(bulk=False, stored=stored)
         case GraphProvider.NEPTUNE:
             return """
                 MATCH (source:Entity {uuid: $edge_data.source_uuid})
@@ -160,20 +203,11 @@ def get_entity_edge_save_query(
 def get_entity_edge_save_bulk_query(
     provider: GraphProvider, has_aoss: bool = False, stored: bool = False
 ) -> str:
-    """Save a batch of entity edges. ``stored`` (Neo4j only): every row is an edge loaded from
+    """Save a batch of entity edges. ``stored`` (Neo4j and FalkorDB): every row is an edge loaded from
     the store, skipped when another writer has deleted it (menhir#261)."""
     match provider:
         case GraphProvider.FALKORDB:
-            return """
-                UNWIND $entity_edges AS edge
-                MATCH (source:Entity {uuid: edge.source_node_uuid})
-                MATCH (target:Entity {uuid: edge.target_node_uuid})
-                MERGE (source)-[r:RELATES_TO {uuid: edge.uuid}]->(target)
-                SET r = edge
-                SET r.fact_embedding = vecf32(edge.fact_embedding)
-                WITH r, edge
-                RETURN edge.uuid AS uuid
-            """
+            return _falkor_edge_save(bulk=True, stored=stored)
         case GraphProvider.NEPTUNE:
             return """
                 UNWIND $entity_edges AS edge

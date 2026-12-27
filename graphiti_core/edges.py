@@ -42,6 +42,7 @@ from graphiti_core.models.edges.edge_db_queries import (
     get_entity_edge_return_query,
     get_entity_edge_save_bulk_query,
     get_entity_edge_save_query,
+    get_falkor_mixed_edge_save_query,
 )
 from graphiti_core.nodes import Node
 from graphiti_core.utils.datetime_utils import ensure_utc
@@ -267,7 +268,7 @@ class EntityEdge(Edge):
     # resolve_extracted_edges clears it before each resolution.
     _attributes_resolved: bool = PrivateAttr(default=False)
     # In-memory only, never saved: the uuid this object was loaded from the store under. While
-    # it still matches ``uuid`` the Neo4j save never recreates the edge if another writer
+    # it still matches ``uuid`` the save never recreates the edge if another writer
     # deleted it meanwhile (menhir#261). A new uuid saves as a new edge (upstream MERGE), as
     # does an object rebuilt from model_dump().
     _loaded_uuid: str | None = PrivateAttr(default=None)
@@ -349,15 +350,7 @@ class EntityEdge(Edge):
             except NotImplementedError:
                 pass
 
-        edge_data = entity_edge_save_row(self, source_key='source_uuid', target_key='target_uuid')
-        result = await driver.execute_query(
-            get_entity_edge_save_query(driver.provider, stored=self._loaded_from_store),
-            edge_data=edge_data,
-        )
-        if driver.provider == GraphProvider.NEO4J:
-            records = await entity_edge_save_records(result)
-            report_deleted_edges_not_saved([self], records)
-            apply_saved_expiry([self], records)
+        result = await save_entity_edge(driver.execute_query, self, driver.provider)
 
         logger.debug(f'Saved edge to Graph: {self.uuid}')
 
@@ -1012,23 +1005,25 @@ def entity_edge_save_row(
 
 
 async def entity_edge_save_records(result: Any) -> list[Any]:
-    """Records from a save's result: an EagerResult, an (records, ...) tuple or a Neo4j result."""
+    """Records from a save's result: an EagerResult, an (records, ...) tuple or a session result."""
     records = getattr(result, 'records', None)
     if isinstance(records, list):
         return records
     if isinstance(result, tuple) and result and isinstance(result[0], list):
         return result[0]
     data = getattr(result, 'data', None)
-    if data is not None and inspect.iscoroutinefunction(data):
-        rows = await data()
+    if callable(data):
+        rows = data()
+        if inspect.isawaitable(rows):
+            rows = await rows
         return rows if isinstance(rows, list) else []
     return []
 
 
 def apply_saved_expiry(edges: Iterable[EntityEdge], records: Iterable[Any]) -> None:
-    """Give in-memory edges the expiry the Neo4j save stored, logging each restore.
+    """Give in-memory edges the expiry the save stored, logging each restore.
 
-    Archolith fork (menhir#259): the Neo4j save keeps an earlier stored expiry over a stale
+    Archolith fork (menhir#259): the save keeps an earlier stored expiry over a stale
     incoming one. Without this the caller's edges, and the AddEpisodeResults built from them,
     would report an edge live that is stored expired. Records lacking the effective values
     (other providers) change nothing. For copies of one edge the last row is the stored state.
@@ -1064,7 +1059,7 @@ def apply_saved_expiry(edges: Iterable[EntityEdge], records: Iterable[Any]) -> N
 
 
 def report_deleted_edges_not_saved(edges: Iterable[EntityEdge], records: list[Any]) -> None:
-    """Log each edge loaded from the store that the Neo4j save skipped as deleted (menhir#261)."""
+    """Log each edge loaded from the store that the save skipped as deleted (menhir#261)."""
     saved: set[str] = set()
     for record in records:
         try:
@@ -1079,27 +1074,72 @@ def report_deleted_edges_not_saved(edges: Iterable[EntityEdge], records: list[An
         )
 
 
+EXPIRY_PROVIDERS = (GraphProvider.NEO4J, GraphProvider.FALKORDB)
+
+
+async def save_entity_edge(
+    run: Callable[..., Awaitable[Any]], edge: EntityEdge, provider: GraphProvider
+) -> Any:
+    row = entity_edge_save_row(edge, source_key='source_uuid', target_key='target_uuid')
+    result = await run(
+        get_entity_edge_save_query(provider, stored=edge._loaded_from_store), edge_data=row
+    )
+    if provider in EXPIRY_PROVIDERS and result is not None:
+        records = await entity_edge_save_records(result)
+        report_deleted_edges_not_saved([edge], records)
+        apply_saved_expiry([edge], records)
+    return result
+
+
+async def save_entity_edge_rows(
+    run: Callable[..., Awaitable[Any]],
+    edges: list[EntityEdge],
+    rows: list[dict[str, Any]],
+    provider: GraphProvider,
+) -> None:
+    """A loaded copy makes every row with its UUID update-only."""
+    loaded = {edge.uuid for edge in edges if edge._loaded_from_store}
+    fresh_rows = [row for row in rows if row['uuid'] not in loaded]
+    loaded_rows = [row for row in rows if row['uuid'] in loaded]
+
+    records: list[Any] = []
+    missing_result = False
+
+    if provider == GraphProvider.FALKORDB and fresh_rows and loaded_rows:
+        # Falkor sessions have no rollback across statements.
+        result = await run(
+            get_falkor_mixed_edge_save_query(),
+            entity_edges=rows,
+            loaded_uuids=sorted(loaded),
+        )
+        if result is not None:
+            records.extend(await entity_edge_save_records(result))
+        else:
+            missing_result = True
+    else:
+        for stored, batch in ((False, fresh_rows), (True, loaded_rows)):
+            if not batch:
+                continue
+            result = await run(
+                get_entity_edge_save_bulk_query(provider, stored=stored),
+                entity_edges=batch,
+            )
+            if result is not None:
+                records.extend(await entity_edge_save_records(result))
+            else:
+                missing_result = True
+
+    if not missing_result:
+        report_deleted_edges_not_saved(edges, records)
+
+    apply_saved_expiry(edges, records)
+
+
 async def save_entity_edge_rows_neo4j(
     run: Callable[..., Awaitable[Any]], edges: list[EntityEdge], rows: list[dict[str, Any]]
 ) -> None:
-    """Run the Neo4j bulk save for ``rows`` (built from ``edges``) and report what it stored.
-
-    Rows of edges loaded from the store use the save that skips an edge another writer deleted
-    (menhir#261); the other rows use the plain save. A uuid counts as loaded when any copy of it
-    was. ``run`` is ``tx.run`` or ``execute_query``.
-    """
-    loaded = {edge.uuid for edge in edges if edge._loaded_from_store}
-    records: list[Any] = []
-    for stored in (False, True):
-        batch = [row for row in rows if (row['uuid'] in loaded) is stored]
-        if batch:
-            result = await run(
-                get_entity_edge_save_bulk_query(GraphProvider.NEO4J, stored=stored),
-                entity_edges=batch,
-            )
-            records.extend(await entity_edge_save_records(result))
-    report_deleted_edges_not_saved(edges, records)
-    apply_saved_expiry(edges, records)
+    """Compatibility entry point for existing fork callers."""
+    await save_entity_edge_rows(run, edges, rows, GraphProvider.NEO4J)
 
 
 def get_entity_edge_from_record(record: Any, provider: GraphProvider) -> EntityEdge:

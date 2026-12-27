@@ -20,12 +20,15 @@ from graphiti_core.driver.driver import GraphDriver, GraphProvider
 from graphiti_core.driver.operations.entity_edge_ops import EntityEdgeOperations
 from graphiti_core.driver.query_executor import QueryExecutor, Transaction
 from graphiti_core.driver.record_parsers import entity_edge_from_record
-from graphiti_core.edges import EntityEdge, entity_edge_save_row
+from graphiti_core.edges import (
+    EntityEdge,
+    entity_edge_save_row,
+    save_entity_edge,
+    save_entity_edge_rows,
+)
 from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.models.edges.edge_db_queries import (
     get_entity_edge_return_query,
-    get_entity_edge_save_bulk_query,
-    get_entity_edge_save_query,
 )
 
 logger = logging.getLogger(__name__)
@@ -38,13 +41,8 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         edge: EntityEdge,
         tx: Transaction | None = None,
     ) -> None:
-        edge_data = entity_edge_save_row(edge, source_key='source_uuid', target_key='target_uuid')
-
-        query = get_entity_edge_save_query(GraphProvider.FALKORDB)
-        if tx is not None:
-            await tx.run(query, edge_data=edge_data)
-        else:
-            await executor.execute_query(query, edge_data=edge_data)
+        run = tx.run if tx is not None else executor.execute_query
+        await save_entity_edge(run, edge, GraphProvider.FALKORDB)
 
         logger.debug(f'Saved Edge to Graph: {edge.uuid}')
 
@@ -61,12 +59,8 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         # Archolith fork: copies of one edge in a batch get one merged state (menhir#262).
         reconcile_edge_copies(edges, [])
         prepared = [entity_edge_save_row(edge) for edge in edges]
-
-        query = get_entity_edge_save_bulk_query(GraphProvider.FALKORDB)
-        if tx is not None:
-            await tx.run(query, entity_edges=prepared)
-        else:
-            await executor.execute_query(query, entity_edges=prepared)
+        run = tx.run if tx is not None else executor.execute_query
+        await save_entity_edge_rows(run, edges, prepared, GraphProvider.FALKORDB)
 
     async def delete(
         self,

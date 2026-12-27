@@ -34,12 +34,15 @@ from graphiti_core.driver.graph_operations.graph_operations import GraphOperatio
 from graphiti_core.edge_expiry import EdgeExpiryHook, edge_expiry_kwargs
 from graphiti_core.edge_invalidation import EdgeInvalidationHook, edge_invalidation_kwargs
 from graphiti_core.edges import (
+    EXPIRY_PROVIDERS,
     Edge,
     EntityEdge,
     EpisodicEdge,
+    apply_saved_expiry,
     create_entity_edge_embeddings,
+    entity_edge_save_records,
     entity_edge_save_row,
-    save_entity_edge_rows_neo4j,
+    save_entity_edge_rows,
 )
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.graphiti_types import GraphitiClients, uses_prompt_routing
@@ -302,7 +305,9 @@ async def update_entity_edges_tx(
         await driver.graph_operations_interface.edge_update_bulk(None, driver, tx, edges)
         return
     query = get_entity_edge_update_bulk_query(driver.provider)
-    await tx.run(query, entity_edges=edges)
+    result = await tx.run(query, entity_edges=edges)
+    if driver.provider in EXPIRY_PROVIDERS:
+        apply_saved_expiry(entity_edges, await entity_edge_save_records(result))
 
 
 async def update_entity_nodes_tx(
@@ -378,10 +383,10 @@ async def add_nodes_and_edges_bulk_tx(
             get_episodic_edge_save_bulk_query(driver.provider),
             episodic_edges=[edge.model_dump() for edge in episodic_edges],
         )
-        if driver.provider == GraphProvider.NEO4J:
+        if driver.provider in EXPIRY_PROVIDERS:
             # Archolith fork (menhir#259, #261): loaded edges are never recreated, and the
             # caller's edges get the expiry the save kept.
-            await save_entity_edge_rows_neo4j(tx.run, entity_edges, edges)
+            await save_entity_edge_rows(tx.run, entity_edges, edges, driver.provider)
         else:
             await tx.run(
                 get_entity_edge_save_bulk_query(driver.provider),

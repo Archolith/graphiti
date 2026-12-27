@@ -64,7 +64,9 @@ def build_falkor_fulltext_query(
     validate_group_ids(group_ids)
 
     group_filter = ''
-    if group_ids:
+    # The empty group has no searchable token. Keep the entire scope in
+    # Cypher for mixed lists too, or the prefilter would discard default rows.
+    if group_ids and '' not in group_ids:
         escaped_group_ids = [f'"{_escape_fulltext_group_id(group_id)}"' for group_id in group_ids]
         group_filter = f'(@group_id:{"|".join(escaped_group_ids)})'
 

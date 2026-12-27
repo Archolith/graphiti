@@ -22,16 +22,13 @@ from graphiti_core.driver.query_executor import QueryExecutor, Transaction
 from graphiti_core.driver.record_parsers import entity_edge_from_record
 from graphiti_core.edges import (
     EntityEdge,
-    apply_saved_expiry,
-    entity_edge_save_records,
     entity_edge_save_row,
-    report_deleted_edges_not_saved,
-    save_entity_edge_rows_neo4j,
+    save_entity_edge,
+    save_entity_edge_rows,
 )
 from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.models.edges.edge_db_queries import (
     get_entity_edge_return_query,
-    get_entity_edge_save_query,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,18 +41,8 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
         edge: EntityEdge,
         tx: Transaction | None = None,
     ) -> None:
-        edge_data = entity_edge_save_row(edge, source_key='source_uuid', target_key='target_uuid')
-
-        # Archolith fork (menhir#261): an edge loaded from the store is never recreated.
-        query = get_entity_edge_save_query(GraphProvider.NEO4J, stored=edge._loaded_from_store)
-        if tx is not None:
-            result = await tx.run(query, edge_data=edge_data)
-        else:
-            result = await executor.execute_query(query, edge_data=edge_data)
-        # Archolith fork (menhir#259): report the expiry the save kept, not the stale one.
-        records = await entity_edge_save_records(result)
-        report_deleted_edges_not_saved([edge], records)
-        apply_saved_expiry([edge], records)
+        run = tx.run if tx is not None else executor.execute_query
+        await save_entity_edge(run, edge, GraphProvider.NEO4J)
 
         logger.debug(f'Saved Edge to Graph: {edge.uuid}')
 
@@ -72,11 +59,8 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
         # Archolith fork: copies of one edge in a batch get one merged state (menhir#262).
         reconcile_edge_copies(edges, [])
         prepared = [entity_edge_save_row(edge) for edge in edges]
-
-        # Archolith fork (menhir#259, #261): loaded edges are never recreated, and the caller's
-        # edges get the expiry the save kept.
         run = tx.run if tx is not None else executor.execute_query
-        await save_entity_edge_rows_neo4j(run, edges, prepared)
+        await save_entity_edge_rows(run, edges, prepared, GraphProvider.NEO4J)
 
     async def delete(
         self,

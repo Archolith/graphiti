@@ -369,7 +369,9 @@ async def env(monkeypatch):
         alice, bob = _node('Alice', group), _node('Bob', group)
         return [alice, bob], [_edge(alice, bob, group)], {alice.uuid: [0], bob.uuid: [0]}
 
-    async def fake_resolve_nodes(clients, extracted_nodes, ep, previous_episodes, entity_types):
+    async def fake_resolve_nodes(
+        clients, extracted_nodes, ep, previous_episodes, entity_types, **_policy
+    ):
         return extracted_nodes, {}, []
 
     async def fake_resolve_edges(clients, edges, ep, nodes, edge_types, edge_type_map):
