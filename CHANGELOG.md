@@ -5,6 +5,26 @@ This file covers the Archolith maintenance fork published as
 The package still imports as `graphiti_core`. For the upstream project's release
 history, see [getzep/graphiti](https://github.com/getzep/graphiti/releases).
 
+## 0.32.1.post6 — 2026-12-27
+
+[Source tag](https://github.com/Archolith/graphiti/tree/v0.32.1.post6) ·
+[PyPI files](https://pypi.org/project/archolith-graphiti-core/0.32.1.post6/)
+
+### Fixed
+
+FalkorDB now saves entity edges by the same rules as Neo4j (Archolith/menhir#258, #259, #261).
+Label: `upstream bug fix`.
+
+- Saving an edge that was loaded earlier no longer clears an expiry stored since then, and no
+  longer recreates an edge that was deleted since then.
+- The save returns the expiry it kept, and the caller's edge objects get it.
+- A FalkorDB session's `run` returns the records of a query that has any. It returned `None`.
+- Full-text search with the empty group in its list returns that group's rows.
+- The MCP server's `get_status` works on FalkorDB.
+
+`PublishFence` now documents that FalkorDB sessions run separate commands, so a failure in
+`after_write` does not undo earlier writes there.
+
 ## 0.32.1.post3 — 2026-12-01
 
 [Source tag](https://github.com/Archolith/graphiti/tree/v0.32.1.post3) ·
