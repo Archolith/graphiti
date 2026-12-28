@@ -1,0 +1,98 @@
+name: Menhir compatibility
+
+# Upstream's workflows only run for `main`. This one covers the fork's `menhir/**` branches.
+on:
+  push:
+    branches: ['menhir/**']
+  pull_request:
+    branches: ['menhir/**']
+
+permissions:
+  contents: read
+
+env:
+  GRAPHITI_TELEMETRY_ENABLED: 'false'
+  PYTHONPATH: ${{ github.workspace }}
+  DISABLE_NEPTUNE: '1'
+  DISABLE_RELATE: '1'
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+        with:
+          version: 'latest'
+      - name: Install the locked dependencies
+        run: uv sync --frozen --extra dev
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - run: uv run --no-sync pyright graphiti_core
+      - name: Run every test that needs no service
+        env:
+          DISABLE_NEO4J: '1'
+          DISABLE_FALKORDB: '1'
+        run: uv run --no-sync pytest tests -q -n auto -m "not integration" --ignore=tests/evals
+      - name: Build the distribution
+        run: uv build
+
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      neo4j:
+        image: neo4j:5.26-community
+        env:
+          NEO4J_AUTH: neo4j/testpassword
+        ports:
+          - 7687:7687
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p testpassword 'RETURN 1'"
+          --health-interval 10s --health-timeout 10s --health-retries 15
+    env:
+      DISABLE_FALKORDB: '1' # No FalkorDB server. The tests start their own embedded one.
+      NEO4J_URI: bolt://127.0.0.1:7687
+      NEO4J_USER: neo4j
+      NEO4J_PASSWORD: testpassword
+      GRAPHITI_SAVE_TEST_NEO4J_URI: bolt://127.0.0.1:7687
+      GRAPHITI_SAVE_TEST_NEO4J_PASSWORD: testpassword
+      OPENAI_API_KEY: not-a-key # The default client needs a value. No test here calls a model.
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3
+        with:
+          version: 'latest'
+      - name: Install with the FalkorDB 6.x engine
+        run: |
+          uv sync --frozen --extra dev --extra falkordblite
+          uv pip install 'falkordblite==1.0.0'
+      # The deselected upstream test has a stale stub and calls a real model. It fails on plain 1.0.1 too.
+      - name: Fork tests on Neo4j and embedded FalkorDB, no skips allowed
+        run: |
+          uv run --no-sync pytest -q -rs --junitxml=live.xml \
+            tests/test_default_group_search_scope_int.py \
+            tests/test_entity_edge_save_after_delete_int.py \
+            tests/test_entity_edge_save_keeps_expiry_int.py \
+            tests/test_entity_edge_save_rows_int.py \
+            tests/test_entity_edge_saved_expiry_int.py \
+            tests/test_falkor_edge_expiry_int.py \
+            tests/test_publish_fence.py \
+            tests/test_tie_order_int.py \
+            tests/ingestion/test_concurrent_ingestion_falkordblite_int.py \
+            --deselect tests/ingestion/test_concurrent_ingestion_falkordblite_int.py::test_scheduler_runs_many_units_on_one_graph
+          python -c 'import xml.etree.ElementTree as ET; assert not ET.parse("live.xml").findall(".//skipped")'
+      - name: Upstream database tests on Neo4j
+        run: |
+          uv run --no-sync pytest -q -rs -m integration \
+            tests/test_crud_operations_int.py \
+            tests/test_group_isolation_int.py \
+            tests/test_saga_save_int.py \
+            tests/test_type_hierarchy_search_int.py
