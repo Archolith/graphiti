@@ -182,7 +182,7 @@ class FalkorCommunityNodeOperations(CommunityNodeOperations):
                     all_nodes = all_nodes[:limit]
                 return all_nodes
 
-        cursor_clause = 'AND c.uuid < $uuid' if uuid_cursor else ''
+        cursor_clause = 'AND toString(c.uuid) < $uuid' if uuid_cursor else ''
         limit_clause = 'LIMIT $limit' if limit is not None else ''
         query = (
             """

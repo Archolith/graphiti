@@ -18,6 +18,13 @@ NEO4J_TO_FALKORDB_MAPPING = {
 }
 
 
+def range_operand(expression: str, provider: GraphProvider) -> str:
+    """Wrap text range operands with toString for FalkorDB, whose range index mis-compares text."""
+    if provider == GraphProvider.FALKORDB:
+        return f'toString({expression})'
+    return expression
+
+
 def get_range_indices(provider: GraphProvider) -> list[LiteralString]:
     if provider == GraphProvider.FALKORDB:
         return [

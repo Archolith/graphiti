@@ -203,7 +203,7 @@ class FalkorEntityNodeOperations(EntityNodeOperations):
                     all_nodes = all_nodes[:limit]
                 return all_nodes
 
-        cursor_clause = 'AND n.uuid < $uuid' if uuid_cursor else ''
+        cursor_clause = 'AND toString(n.uuid) < $uuid' if uuid_cursor else ''
         limit_clause = 'LIMIT $limit' if limit is not None else ''
         query = (
             """

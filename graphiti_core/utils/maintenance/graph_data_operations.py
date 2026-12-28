@@ -17,9 +17,8 @@ limitations under the License.
 import logging
 from datetime import datetime
 
-from typing_extensions import LiteralString
-
 from graphiti_core.driver.driver import GraphDriver, GraphProvider
+from graphiti_core.graph_queries import range_operand
 from graphiti_core.models.nodes.node_db_queries import (
     EPISODIC_NODE_RETURN,
     EPISODIC_NODE_RETURN_NEPTUNE,
@@ -102,7 +101,7 @@ async def retrieve_episodes(
         records, _, _ = await driver.execute_query(
             f"""
             MATCH (s:Saga {{name: $saga_name, group_id: $group_id}})-[:HAS_EPISODE]->(e:Episodic)
-            WHERE e.valid_at <= $reference_time
+            WHERE {range_operand('e.valid_at', driver.provider)} <= $reference_time
             {source_filter}
             RETURN
             """
@@ -135,10 +134,12 @@ async def retrieve_episodes(
         query_filter += '\nAND e.source = $source'
         query_params['source'] = source.name
 
-    query: LiteralString = (
+    query: str = (
         """
                                     MATCH (e:Episodic)
-                                    WHERE e.valid_at <= $reference_time
+                                    WHERE """
+        + range_operand('e.valid_at', driver.provider)
+        + """ <= $reference_time
                                     """
         + query_filter
         + """
