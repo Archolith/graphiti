@@ -15,18 +15,20 @@ limitations under the License.
 """
 
 import logging
-from typing import Any
 
 from graphiti_core.driver.driver import GraphDriver, GraphProvider
 from graphiti_core.driver.operations.entity_edge_ops import EntityEdgeOperations
 from graphiti_core.driver.query_executor import QueryExecutor, Transaction
 from graphiti_core.driver.record_parsers import entity_edge_from_record
-from graphiti_core.edges import EntityEdge, entity_edge_attributes_without_endpoint_keys
+from graphiti_core.edges import (
+    EntityEdge,
+    entity_edge_save_row,
+    save_entity_edge,
+    save_entity_edge_rows,
+)
 from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.models.edges.edge_db_queries import (
     get_entity_edge_return_query,
-    get_entity_edge_save_bulk_query,
-    get_entity_edge_save_query,
 )
 
 logger = logging.getLogger(__name__)
@@ -39,28 +41,8 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         edge: EntityEdge,
         tx: Transaction | None = None,
     ) -> None:
-        edge_data: dict[str, Any] = {
-            'uuid': edge.uuid,
-            'source_uuid': edge.source_node_uuid,
-            'target_uuid': edge.target_node_uuid,
-            'name': edge.name,
-            'fact': edge.fact,
-            'fact_embedding': edge.fact_embedding,
-            'group_id': edge.group_id,
-            'episodes': edge.episodes,
-            'created_at': edge.created_at,
-            'expired_at': edge.expired_at,
-            'valid_at': edge.valid_at,
-            'invalid_at': edge.invalid_at,
-            'reference_time': edge.reference_time,
-        }
-        edge_data.update(entity_edge_attributes_without_endpoint_keys(edge))
-
-        query = get_entity_edge_save_query(GraphProvider.FALKORDB)
-        if tx is not None:
-            await tx.run(query, edge_data=edge_data)
-        else:
-            await executor.execute_query(query, edge_data=edge_data)
+        run = tx.run if tx is not None else executor.execute_query
+        await save_entity_edge(run, edge, GraphProvider.FALKORDB)
 
         logger.debug(f'Saved Edge to Graph: {edge.uuid}')
 
@@ -70,31 +52,9 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         edges: list[EntityEdge],
         tx: Transaction | None = None,
     ) -> None:
-        prepared: list[dict[str, Any]] = []
-        for edge in edges:
-            edge_data: dict[str, Any] = {
-                'uuid': edge.uuid,
-                'source_node_uuid': edge.source_node_uuid,
-                'target_node_uuid': edge.target_node_uuid,
-                'name': edge.name,
-                'fact': edge.fact,
-                'fact_embedding': edge.fact_embedding,
-                'group_id': edge.group_id,
-                'episodes': edge.episodes,
-                'created_at': edge.created_at,
-                'expired_at': edge.expired_at,
-                'valid_at': edge.valid_at,
-                'invalid_at': edge.invalid_at,
-                'reference_time': edge.reference_time,
-            }
-            edge_data.update(entity_edge_attributes_without_endpoint_keys(edge))
-            prepared.append(edge_data)
-
-        query = get_entity_edge_save_bulk_query(GraphProvider.FALKORDB)
-        if tx is not None:
-            await tx.run(query, entity_edges=prepared)
-        else:
-            await executor.execute_query(query, entity_edges=prepared)
+        prepared = [entity_edge_save_row(edge) for edge in edges]
+        run = tx.run if tx is not None else executor.execute_query
+        await save_entity_edge_rows(run, edges, prepared, GraphProvider.FALKORDB)
 
     async def delete(
         self,

@@ -48,17 +48,98 @@ SIMPLE_EDGE_RETURN = """
 """
 
 
-def get_entity_edge_save_query(provider: GraphProvider) -> str:
+# Full-replace save of a Neo4j entity edge that never undoes a stored expiry. A writer that
+# fetched the edge before another writer expired it would otherwise save it back live, or with a
+# later end. Once the stored edge is expired, the save keeps the earliest expired_at and the
+# earliest non-null invalid_at (the reconcile_edge_copies rule). The lock write comes first so
+# the stored values read next are the latest committed ones (read committed); the full replace
+# then drops the lock property.
+_NEO4J_KEEP_STORED_EXPIRY = """
+                SET e._graphiti_save_lock = true
+                WITH e{carry}, e.expired_at AS stored_expired_at, e.invalid_at AS stored_invalid_at
+                SET e = {row}
+                FOREACH (keep IN CASE WHEN stored_expired_at IS NOT NULL THEN [1] ELSE [] END |
+                    SET e.expired_at = CASE
+                            WHEN {row}.expired_at IS NULL OR stored_expired_at < {row}.expired_at
+                            THEN stored_expired_at ELSE {row}.expired_at END,
+                        e.invalid_at = CASE
+                            WHEN {row}.invalid_at IS NULL
+                                OR (stored_invalid_at IS NOT NULL AND stored_invalid_at < {row}.invalid_at)
+                            THEN stored_invalid_at ELSE {row}.invalid_at END)
+"""
+
+
+# FalkorDB serializes writes per graph. Capture the two old values inside the same command,
+# before replacing the map. The driver serializes datetimes to comparable UTC ISO strings.
+# Only an expired edge constrains invalid_at: a live edge's planned end can still change.
+_FALKOR_KEEP_STORED_EXPIRY = """
+                WITH {rel}{carry}, {rel}.expired_at AS stored_expired_at,
+                     {rel}.invalid_at AS stored_invalid_at
+                SET {rel} = {row}
+                SET {rel}.fact_embedding = vecf32({row}.fact_embedding),
+                    {rel}.expired_at = CASE
+                        WHEN stored_expired_at IS NOT NULL
+                             AND ({row}.expired_at IS NULL OR stored_expired_at < {row}.expired_at)
+                        THEN stored_expired_at ELSE {row}.expired_at END,
+                    {rel}.invalid_at = CASE
+                        WHEN stored_expired_at IS NOT NULL AND stored_invalid_at IS NOT NULL
+                             AND ({row}.invalid_at IS NULL OR stored_invalid_at < {row}.invalid_at)
+                        THEN stored_invalid_at ELSE {row}.invalid_at END
+"""
+
+
+def _falkor_edge_save(*, bulk: bool, stored: bool, mixed: bool = False) -> str:
+    """Only a new edge may create a relationship. Match loaded edges in the same write."""
+    row = 'edge' if bulk else '$edge_data'
+    rel = 'r' if bulk else 'e'
+    key = 'node_uuid' if bulk else 'uuid'
+    action = 'MATCH' if stored else 'MERGE'
+    guard = ''
+    if mixed:
+        # Keep the existence check and all writes in a single Falkor command.
+        guard = """
+        OPTIONAL MATCH (source)-[existing:RELATES_TO {uuid: edge.uuid}]->(target)
+        WITH source, target, edge, existing
+        WHERE existing IS NOT NULL OR NOT (edge.uuid IN $loaded_uuids)
+        """
+    unwind = 'UNWIND $entity_edges AS edge' if bulk else ''
+    keep = _FALKOR_KEEP_STORED_EXPIRY.format(rel=rel, row=row, carry=', edge' if bulk else '')
+    return f"""
+        {unwind}
+        MATCH (source:Entity {{uuid: {row}.source_{key}}})
+        MATCH (target:Entity {{uuid: {row}.target_{key}}})
+        {guard}
+        {action} (source)-[{rel}:RELATES_TO {{uuid: {row}.uuid}}]->(target)
+        {keep}
+        RETURN {rel}.uuid AS uuid, {rel}.expired_at AS expired_at, {rel}.invalid_at AS invalid_at
+    """
+
+
+def get_falkor_mixed_edge_save_query() -> str:
+    return _falkor_edge_save(bulk=True, stored=False, mixed=True)
+
+
+# The save of an edge loaded from the store. After the endpoints match, every stored copy of
+# its uuid is locked; when none is left, another writer deleted the edge and the row is
+# skipped, so a stale save never recreates it. A delete that commits between reading the copies
+# and locking them fails this transaction instead. The copies are unlocked after the save (a
+# copy that is e already lost the lock to the full replace).
+_NEO4J_LOCK_STORED_COPIES = """
+                WITH source, target{carry}, [()-[stored:RELATES_TO {{uuid: {row}.uuid}}]->() | stored] AS stored_copies
+                WHERE size(stored_copies) > 0
+                FOREACH (stored IN stored_copies | SET stored._graphiti_save_lock = true)
+"""
+_NEO4J_UNLOCK_STORED_COPIES = """
+                FOREACH (stored IN stored_copies | REMOVE stored._graphiti_save_lock)
+"""
+
+
+def get_entity_edge_save_query(provider: GraphProvider, stored: bool = False) -> str:
+    """Save one entity edge. ``stored`` (Neo4j and FalkorDB): the edge was loaded from the store,
+    so the save skips it when another writer has deleted it."""
     match provider:
         case GraphProvider.FALKORDB:
-            return """
-                MATCH (source:Entity {uuid: $edge_data.source_uuid})
-                MATCH (target:Entity {uuid: $edge_data.target_uuid})
-                MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
-                SET e = $edge_data
-                SET e.fact_embedding = vecf32($edge_data.fact_embedding)
-                RETURN e.uuid AS uuid
-            """
+            return _falkor_edge_save(bulk=False, stored=stored)
         case GraphProvider.NEPTUNE:
             return """
                 MATCH (source:Entity {uuid: $edge_data.source_uuid})
@@ -78,31 +159,47 @@ def get_entity_edge_save_query(provider: GraphProvider) -> str:
                 RETURN e.uuid AS uuid
             """
         case _:  # Neo4j
-            return """
-                MATCH (source:Entity {uuid: $edge_data.source_uuid})
-                MATCH (target:Entity {uuid: $edge_data.target_uuid})
-                MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
-                SET e = $edge_data
-                WITH e CALL db.create.setRelationshipVectorProperty(
-                    e, "fact_embedding", $edge_data.fact_embedding
+            save_embedding_query = (
+                """WITH e CALL db.create.setRelationshipVectorProperty("""
+                """e, "fact_embedding", $edge_data.fact_embedding)"""
+            )
+            if stored:
+                return (
+                    """
+                        MATCH (source:Entity {uuid: $edge_data.source_uuid})
+                        MATCH (target:Entity {uuid: $edge_data.target_uuid})
+                        """
+                    + _NEO4J_LOCK_STORED_COPIES.format(row='$edge_data', carry='')
+                    + """
+                        MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
+                        """
+                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='$edge_data', carry=', stored_copies')
+                    + _NEO4J_UNLOCK_STORED_COPIES
+                    + save_embedding_query
+                    + """
+                RETURN e.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at
+                """
                 )
-                RETURN e.uuid AS uuid
-            """
+            return (
+                """
+                        MATCH (source:Entity {uuid: $edge_data.source_uuid})
+                        MATCH (target:Entity {uuid: $edge_data.target_uuid})
+                        MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
+                        """
+                + _NEO4J_KEEP_STORED_EXPIRY.format(row='$edge_data', carry='')
+                + save_embedding_query
+                + """
+                RETURN e.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at
+                """
+            )
 
 
-def get_entity_edge_save_bulk_query(provider: GraphProvider) -> str:
+def get_entity_edge_save_bulk_query(provider: GraphProvider, stored: bool = False) -> str:
+    """Save a batch of entity edges. ``stored`` (Neo4j and FalkorDB): every row is an edge loaded
+    from the store, skipped when another writer has deleted it."""
     match provider:
         case GraphProvider.FALKORDB:
-            return """
-                UNWIND $entity_edges AS edge
-                MATCH (source:Entity {uuid: edge.source_node_uuid})
-                MATCH (target:Entity {uuid: edge.target_node_uuid})
-                MERGE (source)-[r:RELATES_TO {uuid: edge.uuid}]->(target)
-                SET r = edge
-                SET r.fact_embedding = vecf32(edge.fact_embedding)
-                WITH r, edge
-                RETURN edge.uuid AS uuid
-            """
+            return _falkor_edge_save(bulk=True, stored=stored)
         case GraphProvider.NEPTUNE:
             return """
                 UNWIND $entity_edges AS edge
@@ -124,15 +221,41 @@ def get_entity_edge_save_bulk_query(provider: GraphProvider) -> str:
                 RETURN edge.uuid AS uuid
             """
         case _:
-            return """
+            save_embedding_query = (
+                """WITH e, edge CALL db.create.setRelationshipVectorProperty("""
+                """e, "fact_embedding", edge.fact_embedding)"""
+            )
+            if stored:
+                return (
+                    """
+                    UNWIND $entity_edges AS edge
+                    MATCH (source:Entity {uuid: edge.source_node_uuid})
+                    MATCH (target:Entity {uuid: edge.target_node_uuid})
+                    """
+                    + _NEO4J_LOCK_STORED_COPIES.format(row='edge', carry=', edge')
+                    + """
+                    MERGE (source)-[e:RELATES_TO {uuid: edge.uuid}]->(target)
+                    """
+                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='edge', carry=', edge, stored_copies')
+                    + _NEO4J_UNLOCK_STORED_COPIES
+                    + save_embedding_query
+                    + """
+                RETURN edge.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at
+            """
+                )
+            return (
+                """
                     UNWIND $entity_edges AS edge
                     MATCH (source:Entity {uuid: edge.source_node_uuid})
                     MATCH (target:Entity {uuid: edge.target_node_uuid})
                     MERGE (source)-[e:RELATES_TO {uuid: edge.uuid}]->(target)
-                    SET e = edge
-                    WITH e, edge CALL db.create.setRelationshipVectorProperty(e, "fact_embedding", edge.fact_embedding)
-                RETURN edge.uuid AS uuid
+                    """
+                + _NEO4J_KEEP_STORED_EXPIRY.format(row='edge', carry=', edge')
+                + save_embedding_query
+                + """
+                RETURN edge.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at
             """
+            )
 
 
 def get_entity_edge_update_bulk_query(provider: GraphProvider) -> str:

@@ -16,14 +16,20 @@ limitations under the License.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from datetime import datetime
-from typing import TYPE_CHECKING, LiteralString
+from typing import TYPE_CHECKING, Any, LiteralString
 
 from graphiti_core.driver.driver import GraphProvider
 from graphiti_core.driver.operations.episode_node_ops import serialize_episode_metadata
 from graphiti_core.driver.operations.graph_utils import Neighbor, label_propagation
 from graphiti_core.driver.query_executor import QueryExecutor
-from graphiti_core.edges import EpisodicEdge
+from graphiti_core.edges import (
+    EXPIRY_PROVIDERS,
+    EpisodicEdge,
+    entity_edge_save_records,
+    save_entity_edge_row_records,
+)
 from graphiti_core.helpers import semaphore_gather
 from graphiti_core.models.edges.edge_db_queries import (
     EPISODIC_EDGE_SAVE_BULK,
@@ -321,7 +327,12 @@ class GraphMaintenanceOperations:
         episodic_edges: list[EpisodicEdge],
         nodes: list[dict],
         edges: list[dict],
-    ) -> None:
+        *,
+        loaded_edge_uuids: Collection[str] = (),
+    ) -> list[Any] | None:
+        """Save the batch. Returns the records of the entity edge save, or None when the
+        provider gives none. A uuid in ``loaded_edge_uuids`` is an edge loaded from the store:
+        every row with it is update-only."""
         for episode in episodes:
             episode['episode_metadata'] = serialize_episode_metadata(
                 episode.get('episode_metadata')
@@ -335,10 +346,15 @@ class GraphMaintenanceOperations:
             EPISODIC_EDGE_SAVE_BULK,
             episodic_edges=[edge.model_dump() for edge in episodic_edges],
         )
+        if driver.provider in EXPIRY_PROVIDERS:
+            return await save_entity_edge_row_records(
+                tx.run, edges, loaded_edge_uuids, driver.provider
+            )
         await tx.run(
             get_entity_edge_save_bulk_query(driver.provider),
             entity_edges=edges,
         )
+        return None
 
     async def update_entity_nodes_bulk(
         self,
@@ -354,6 +370,10 @@ class GraphMaintenanceOperations:
         driver: GraphDriver,
         tx: GraphDriverSession,
         edges: list[dict],
-    ) -> None:
+    ) -> list[Any] | None:
+        """Update stored edges. Returns the records of the update, or None without a result."""
         query = get_entity_edge_update_bulk_query(driver.provider)
-        await tx.run(query, entity_edges=edges)
+        result = await tx.run(query, entity_edges=edges)
+        if driver.provider in EXPIRY_PROVIDERS and result is not None:
+            return await entity_edge_save_records(result)
+        return None

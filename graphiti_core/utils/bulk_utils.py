@@ -24,11 +24,14 @@ from pydantic import BaseModel, Field
 
 from graphiti_core.driver.driver import GraphDriver, GraphDriverSession
 from graphiti_core.edges import (
+    EXPIRY_PROVIDERS,
     Edge,
     EntityEdge,
     EpisodicEdge,
+    apply_saved_expiry,
     create_entity_edge_embeddings,
-    entity_edge_attributes_without_endpoint_keys,
+    entity_edge_save_row,
+    report_deleted_edges_not_saved,
 )
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.graphiti_types import GraphitiClients
@@ -173,31 +176,9 @@ async def _entity_edge_record(edge: EntityEdge, embedder: EmbedderClient) -> dic
     """Return the query parameters of one entity edge for a bulk save or a bulk update."""
     if edge.fact_embedding is None:
         await edge.generate_embedding(embedder)
-    edge_data: dict[str, Any] = {
-        'uuid': edge.uuid,
-        'source_node_uuid': edge.source_node_uuid,
-        'target_node_uuid': edge.target_node_uuid,
-        'name': edge.name,
-        'fact': edge.fact,
-        'group_id': edge.group_id,
-        'episodes': edge.episodes,
-        'created_at': edge.created_at,
-        'expired_at': edge.expired_at,
-        'valid_at': edge.valid_at,
-        'invalid_at': edge.invalid_at,
-        'reference_time': edge.reference_time,
-        'fact_embedding': edge.fact_embedding,
-    }
-
-    # Merge attributes without overwriting explicit edge fields.
-    # Attributes may contain stale string versions of typed fields
-    # (e.g. reference_time as ISO string) that would replace the
-    # datetime values set above.
-    for k, v in entity_edge_attributes_without_endpoint_keys(edge).items():
-        if k not in edge_data:
-            edge_data[k] = v
-
-    return edge_data
+    # One row builder for every save path; a core field always wins over an attribute that
+    # holds a stale string copy of it.
+    return entity_edge_save_row(edge)
 
 
 async def update_entity_edges_tx(
@@ -210,7 +191,10 @@ async def update_entity_edges_tx(
     if not entity_edges:
         return
     edges = [await _entity_edge_record(edge, embedder) for edge in entity_edges]
-    await driver.graph_ops.update_entity_edges_bulk(driver, tx, edges)
+    records = await driver.graph_ops.update_entity_edges_bulk(driver, tx, edges)
+    if records is not None:
+        # The update keeps an earlier stored expiry; the caller's edges must say so.
+        apply_saved_expiry(entity_edges, records)
 
 
 async def update_entity_nodes_tx(
@@ -243,9 +227,26 @@ async def add_nodes_and_edges_bulk_tx(
     nodes = [await _entity_node_record(node, embedder) for node in entity_nodes]
     edges = [await _entity_edge_record(edge, embedder) for edge in entity_edges]
 
-    await driver.graph_ops.add_nodes_and_edges_bulk(
-        driver, tx, episodes, episodic_edges, nodes, edges
+    if driver.provider not in EXPIRY_PROVIDERS:
+        # Relate and third-party graph_ops overrides do not know loaded_edge_uuids.
+        await driver.graph_ops.add_nodes_and_edges_bulk(
+            driver, tx, episodes, episodic_edges, nodes, edges
+        )
+        return
+
+    records = await driver.graph_ops.add_nodes_and_edges_bulk(
+        driver,
+        tx,
+        episodes,
+        episodic_edges,
+        nodes,
+        edges,
+        loaded_edge_uuids={edge.uuid for edge in entity_edges if edge._loaded_from_store},
     )
+    # None: the provider returned no records, so nothing says an edge was skipped.
+    if records is not None:
+        report_deleted_edges_not_saved(entity_edges, records)
+        apply_saved_expiry(entity_edges, records)
 
 
 async def extract_nodes_and_edges_bulk(

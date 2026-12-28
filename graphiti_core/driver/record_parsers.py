@@ -39,7 +39,7 @@ def entity_edge_from_record(record: Any) -> EntityEdge:
     """Parse an entity edge from a database record."""
     attributes = strip_entity_edge_reserved_keys(record['attributes'])
 
-    return EntityEdge(
+    edge = EntityEdge(
         uuid=record['uuid'],
         source_node_uuid=record['source_node_uuid'],
         target_node_uuid=record['target_node_uuid'],
@@ -55,6 +55,9 @@ def entity_edge_from_record(record: Any) -> EntityEdge:
         reference_time=parse_db_date(record.get('reference_time')),
         attributes=attributes,
     )
+    # The save never recreates an edge loaded from the store.
+    edge._loaded_from_store = True
+    return edge
 
 
 def episodic_node_from_record(record: Any) -> EpisodicNode:

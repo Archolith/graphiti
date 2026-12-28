@@ -14,18 +14,27 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import inspect
 import logging
 from abc import ABC
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from datetime import datetime
 from time import time
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
+from graphiti_core.driver.driver import GraphProvider
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.helpers import graph_safe_attribute_values, parse_db_date
+from graphiti_core.models.edges.edge_db_queries import (
+    get_entity_edge_save_bulk_query,
+    get_entity_edge_save_query,
+    get_falkor_mixed_edge_save_query,
+)
 from graphiti_core.nodes import Node
+from graphiti_core.utils.datetime_utils import ensure_utc
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +115,20 @@ class EntityEdge(Edge):
         default={}, description='Additional attributes of the edge. Dependent on edge name'
     )
 
+    # In-memory only, never saved: the uuid this object was loaded from the store under. While
+    # it still matches ``uuid`` the save never recreates the edge if another writer deleted it
+    # meanwhile. A new uuid saves as a new edge (MERGE), as does an object rebuilt from
+    # model_dump(); model_copy and deepcopy keep the mark.
+    _loaded_uuid: str | None = PrivateAttr(default=None)
+
+    @property
+    def _loaded_from_store(self) -> bool:
+        return self._loaded_uuid is not None and self._loaded_uuid == self.uuid
+
+    @_loaded_from_store.setter
+    def _loaded_from_store(self, value: bool) -> None:
+        self._loaded_uuid = self.uuid if value else None
+
     @model_validator(mode='before')
     @classmethod
     def coerce_none_fields(cls, data: Any) -> Any:
@@ -158,6 +181,191 @@ def entity_edge_attributes_without_endpoint_keys(edge: EntityEdge) -> dict[str, 
     return {key: value for key, value in attributes.items() if key not in ENTITY_EDGE_ENDPOINT_KEYS}
 
 
+def entity_edge_save_row(
+    edge: EntityEdge,
+    *,
+    source_key: str = 'source_node_uuid',
+    target_key: str = 'target_node_uuid',
+) -> dict[str, Any]:
+    """The row a full-replace entity-edge save writes.
+
+    Every save path builds its row here, so none drops a core field and no attribute replaces
+    one. Attributes can hold stale string copies of typed fields, so a core field always wins
+    over an attribute of the same name, whatever the key.
+    """
+    row: dict[str, Any] = {
+        'uuid': edge.uuid,
+        source_key: edge.source_node_uuid,
+        target_key: edge.target_node_uuid,
+        'name': edge.name,
+        'fact': edge.fact,
+        'fact_embedding': edge.fact_embedding,
+        'group_id': edge.group_id,
+        'episodes': edge.episodes,
+        'created_at': edge.created_at,
+        'expired_at': edge.expired_at,
+        'valid_at': edge.valid_at,
+        'invalid_at': edge.invalid_at,
+        'reference_time': edge.reference_time,
+    }
+    for key, value in entity_edge_attributes_without_endpoint_keys(edge).items():
+        if key not in ENTITY_EDGE_RESERVED_KEYS:
+            row[key] = value
+    return row
+
+
+async def entity_edge_save_records(result: Any) -> list[Any]:
+    """Records from a save's result: an EagerResult, an (records, ...) tuple or a session result."""
+    records = getattr(result, 'records', None)
+    if isinstance(records, list):
+        return records
+    if isinstance(result, tuple) and result and isinstance(result[0], list):
+        return result[0]
+    data = getattr(result, 'data', None)
+    if callable(data):
+        rows = data()
+        if inspect.isawaitable(rows):
+            rows = await rows
+        return rows if isinstance(rows, list) else []
+    return []
+
+
+def apply_saved_expiry(edges: Iterable[EntityEdge], records: Iterable[Any]) -> None:
+    """Give in-memory edges the expiry the save stored, logging each restore.
+
+    The save keeps an earlier stored expiry over a stale incoming one. Without this the
+    caller's edges, and the results built from them, would report an edge live that is stored
+    expired. Records lacking the stored values (other providers) change nothing. For copies of
+    one edge the last row is the stored state.
+    """
+    stored: dict[str, tuple[datetime | None, datetime | None]] = {}
+    for record in records:
+        try:
+            stored[record['uuid']] = (
+                parse_db_date(record['expired_at']),
+                parse_db_date(record['invalid_at']),
+            )
+        except (KeyError, TypeError, IndexError):
+            return
+    for edge in edges:
+        if edge.uuid not in stored:
+            continue
+        expired_at, invalid_at = stored[edge.uuid]
+        if ensure_utc(edge.expired_at) == ensure_utc(expired_at) and ensure_utc(
+            edge.invalid_at
+        ) == ensure_utc(invalid_at):
+            continue
+        logger.info(
+            'Edge %s keeps its stored expiry over a stale save: '
+            'expired_at %s -> %s, invalid_at %s -> %s',
+            edge.uuid,
+            edge.expired_at,
+            expired_at,
+            edge.invalid_at,
+            invalid_at,
+        )
+        edge.expired_at = expired_at
+        edge.invalid_at = invalid_at
+
+
+def report_deleted_edges_not_saved(edges: Iterable[EntityEdge], records: list[Any]) -> None:
+    """Log each edge loaded from the store that the save skipped as deleted."""
+    saved: set[str] = set()
+    for record in records:
+        try:
+            saved.add(record['uuid'])
+        except (KeyError, TypeError, IndexError):
+            return
+    for uuid in sorted({edge.uuid for edge in edges if edge._loaded_from_store} - saved):
+        logger.info(
+            'Edge %s was not saved: no stored copy with its uuid is left '
+            '(deleted by another writer, or an endpoint node is missing)',
+            uuid,
+        )
+
+
+# Providers whose save query returns the stored expiry and skips a deleted loaded edge.
+EXPIRY_PROVIDERS = (GraphProvider.NEO4J, GraphProvider.FALKORDB)
+
+
+async def save_entity_edge(
+    run: Callable[..., Awaitable[Any]], edge: EntityEdge, provider: GraphProvider
+) -> Any:
+    row = entity_edge_save_row(edge, source_key='source_uuid', target_key='target_uuid')
+    result = await run(
+        get_entity_edge_save_query(provider, stored=edge._loaded_from_store), edge_data=row
+    )
+    if provider in EXPIRY_PROVIDERS and result is not None:
+        records = await entity_edge_save_records(result)
+        report_deleted_edges_not_saved([edge], records)
+        apply_saved_expiry([edge], records)
+    return result
+
+
+async def save_entity_edge_row_records(
+    run: Callable[..., Awaitable[Any]],
+    rows: list[dict[str, Any]],
+    loaded_uuids: Collection[str],
+    provider: GraphProvider,
+) -> list[Any] | None:
+    """Save rows and return the records the save queries returned.
+
+    A uuid in ``loaded_uuids`` makes every row with that uuid update-only, so a loaded copy
+    that is in the batch with a fresh copy of the same edge never recreates it. Returns None
+    when a query gave no result (the records are then unknown, not empty). Sends no query for
+    zero rows.
+    """
+    loaded = set(loaded_uuids)
+    fresh_rows = [row for row in rows if row['uuid'] not in loaded]
+    loaded_rows = [row for row in rows if row['uuid'] in loaded]
+
+    records: list[Any] = []
+    missing_result = False
+
+    if provider == GraphProvider.FALKORDB and fresh_rows and loaded_rows:
+        # Falkor sessions have no rollback across statements: one command does the check and
+        # all the writes.
+        result = await run(
+            get_falkor_mixed_edge_save_query(),
+            entity_edges=rows,
+            loaded_uuids=sorted(loaded),
+        )
+        if result is not None:
+            records.extend(await entity_edge_save_records(result))
+        else:
+            missing_result = True
+    else:
+        for stored, batch in ((False, fresh_rows), (True, loaded_rows)):
+            if not batch:
+                continue
+            result = await run(
+                get_entity_edge_save_bulk_query(provider, stored=stored),
+                entity_edges=batch,
+            )
+            if result is not None:
+                records.extend(await entity_edge_save_records(result))
+            else:
+                missing_result = True
+
+    return None if missing_result else records
+
+
+async def save_entity_edge_rows(
+    run: Callable[..., Awaitable[Any]],
+    edges: list[EntityEdge],
+    rows: list[dict[str, Any]],
+    provider: GraphProvider,
+) -> None:
+    """Save the rows of ``edges``; an edge loaded from the store is update-only."""
+    loaded = {edge.uuid for edge in edges if edge._loaded_from_store}
+    records = await save_entity_edge_row_records(run, rows, loaded, provider)
+    if records is None:
+        # No result: nothing says which edges were saved, so none is reported as deleted.
+        return
+    report_deleted_edges_not_saved(edges, records)
+    apply_saved_expiry(edges, records)
+
+
 def get_entity_edge_from_record(record: Any) -> EntityEdge:
     episodes = record['episodes']
     attributes = strip_entity_edge_reserved_keys(record['attributes'])
@@ -178,6 +386,7 @@ def get_entity_edge_from_record(record: Any) -> EntityEdge:
         reference_time=parse_db_date(record.get('reference_time')),
         attributes=attributes,
     )
+    edge._loaded_from_store = True
 
     return edge
 
