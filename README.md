@@ -34,6 +34,45 @@ Graphiti
 
 &nbsp;
 
+> [!TIP]
+> Check out the new [MCP server for Graphiti](mcp_server/README.md)! Give Claude, Cursor, and other MCP clients powerful
+> context graph-based memory with temporal awareness.
+
+## Archolith soft-fork maintenance
+
+This repository is the **Archolith soft fork** of [getzep/graphiti](https://github.com/getzep/graphiti), maintained for
+Menhir. Its PyPI distribution is `archolith-graphiti-core` and its Python import remains `graphiti_core`.
+The upstream installation command below installs upstream Graphiti, not this fork.
+See the [Archolith fork changelog](CHANGELOG.md) for release-specific changes.
+
+To install the Archolith fork after publication, use
+`pip install archolith-graphiti-core==1.0.1.post1` (or add the same exact version
+with `uv`). Do not install it alongside upstream `graphiti-core`: both provide
+the `graphiti_core` import package.
+
+- **Purpose:** a maintenance line that tracks upstream Graphiti while carrying Menhir-specific policy divergences.
+- **Baseline:** upstream `getzep/graphiti` tag `v1.0.1` (graphiti-core `1.0.1`).
+- **Release source:** tag `v1.0.1.post1` records the reviewed fork commit used for the public wheel.
+- **Remotes:** `origin` is `Archolith/graphiti` (the public fork); `upstream` is `getzep/graphiti`.
+- **Consumer pinning:** Menhir consumes an exact fork distribution version and verifies the PyPI artifact hash;
+  each release is traced to a reviewed fork commit. Never consume a moving branch or tag.
+- **Migration status:** native extraction, resolution and request-guard hooks are implemented; Menhir integration is gated separately.
+
+### Maintenance procedure
+
+1. Fetch upstream (`git fetch upstream`).
+2. Assess incoming changes; apply them by deliberate cherry-pick or rebase **in a separate worktree**.
+3. Run equivalence, regression, and packaging gates before accepting anything.
+4. Publish a uniquely versioned fork wheel, then update Menhir's exact version and lock hashes only after gates pass.
+5. Never blindly merge upstream `main` into the maintenance line.
+
+Every fork customization commit must be labeled with exactly one of:
+
+- `upstream bug fix`
+- `Menhir policy divergence`
+- `provider compatibility`
+- `temporary workaround`
+
 Graphiti is a framework for building and querying temporal context graphs for AI agents. Unlike static knowledge graphs,
 Graphiti's context graphs track how facts change over time, maintain provenance to source data, and support both
 prescribed and learned ontology — making them purpose-built for agents operating on evolving, real-world data.
