@@ -10,29 +10,30 @@ against a shared instance). Optional GRAPHITI_SAVE_TEST_NEO4J_USER / _PASSWORD.
 
 import asyncio
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
 
 from graphiti_core.driver.driver import GraphProvider
-from graphiti_core.driver.neo4j.operations.entity_edge_ops import Neo4jEntityEdgeOperations
 from graphiti_core.edges import EntityEdge
 from graphiti_core.models.edges.edge_db_queries import get_entity_edge_save_query
 from graphiti_core.nodes import EntityNode
+from graphiti_core.utils.bulk_utils import update_entity_edges_tx
 
 URI = os.getenv('GRAPHITI_SAVE_TEST_NEO4J_URI')
 pytestmark = pytest.mark.skipif(not URI, reason='GRAPHITI_SAVE_TEST_NEO4J_URI not set')
 
-CREATED = datetime(2024, 3, 1, tzinfo=timezone.utc)
-VALID = datetime(2024, 3, 27, tzinfo=timezone.utc)
-OWN_END = datetime(2024, 4, 1, tzinfo=timezone.utc)
-TRUNCATED = datetime(2024, 3, 28, tzinfo=timezone.utc)
-EXPIRED = datetime(2024, 4, 5, tzinfo=timezone.utc)
-LATER_EXPIRED = datetime(2024, 4, 9, tzinfo=timezone.utc)
-EARLIER_EXPIRED = datetime(2024, 4, 3, tzinfo=timezone.utc)
-EARLIER_END = datetime(2024, 3, 20, tzinfo=timezone.utc)
+CREATED = datetime(2024, 3, 1, tzinfo=UTC)
+VALID = datetime(2024, 3, 27, tzinfo=UTC)
+OWN_END = datetime(2024, 4, 1, tzinfo=UTC)
+TRUNCATED = datetime(2024, 3, 28, tzinfo=UTC)
+EXPIRED = datetime(2024, 4, 5, tzinfo=UTC)
+LATER_EXPIRED = datetime(2024, 4, 9, tzinfo=UTC)
+EARLIER_EXPIRED = datetime(2024, 4, 3, tzinfo=UTC)
+EARLIER_END = datetime(2024, 3, 20, tzinfo=UTC)
 EMBEDDING = [0.1, 0.2, 0.3]
 
 
@@ -62,7 +63,7 @@ async def _nodes(driver, group: str) -> tuple[EntityNode, EntityNode]:
     rome = EntityNode(name='Rome', group_id=group, labels=['Entity'], created_at=CREATED)
     for node in (user, rome):
         node.name_embedding = EMBEDDING
-        await node.save(driver)
+        await driver.entity_node_ops.save(driver, node)
     return user, rome
 
 
@@ -86,7 +87,7 @@ def _edge(source: EntityNode, target: EntityNode, **overrides) -> EntityEdge:
     return EntityEdge(**fields)
 
 
-async def _stored(driver, uuid: str) -> dict:
+async def _stored(driver, uuid: str) -> dict[str, Any]:
     records, _, _ = await driver.execute_query(
         'MATCH ()-[e:RELATES_TO {uuid: $uuid}]->() RETURN properties(e) AS props', uuid=uuid
     )
@@ -102,23 +103,37 @@ def _expired_copy(edge: EntityEdge) -> EntityEdge:
     return edge.model_copy(update={'invalid_at': TRUNCATED, 'expired_at': EXPIRED})
 
 
-async def _save_single(edge: EntityEdge, driver) -> None:
-    await edge.save(driver)
+async def _save_ops(edge: EntityEdge, driver) -> None:
+    await driver.entity_edge_ops.save(driver, edge)
 
 
 async def _save_bulk(edge: EntityEdge, driver) -> None:
-    await Neo4jEntityEdgeOperations().save_bulk(driver, [edge])
+    await driver.entity_edge_ops.save_bulk(driver, [edge])
 
 
-SAVES = pytest.mark.parametrize('save', [_save_single, _save_bulk], ids=['single', 'bulk'])
+async def _save_update_tx(edge: EntityEdge, driver) -> None:
+    await driver.execute_write(update_entity_edges_tx, [edge], MagicMock(), driver)
 
 
-@SAVES
+SAVES = pytest.mark.parametrize(
+    'save',
+    [_save_ops, _save_bulk],
+    ids=['ops.save', 'ops.save_bulk'],
+)
+
+STALE_SAVES = pytest.mark.parametrize(
+    'save',
+    [_save_ops, _save_bulk, _save_update_tx],
+    ids=['ops.save', 'ops.save_bulk', 'update_entity_edges_tx'],
+)
+
+
+@STALE_SAVES
 @pytest.mark.asyncio
 async def test_stale_live_save_keeps_the_stored_expiry(driver, group, save) -> None:
     user, rome = await _nodes(driver, group)
     live = _edge(user, rome)
-    await save(live, driver)
+    await _save_ops(live, driver)
     stale = live.model_copy(update={'episodes': ['ep-1', 'ep-2']})  # A fetched before B
 
     await save(_expired_copy(live), driver)  # B: contradiction truncates and expires
@@ -130,14 +145,16 @@ async def test_stale_live_save_keeps_the_stored_expiry(driver, group, save) -> N
     assert props['episodes'] == ['ep-1', 'ep-2']  # the rest of A's save still applies
     assert props['time_world_end'] == OWN_END.isoformat()
     assert '_graphiti_save_lock' not in props
+    assert stale.expired_at == EXPIRED
+    assert stale.invalid_at == TRUNCATED
 
 
-@SAVES
+@STALE_SAVES
 @pytest.mark.asyncio
 async def test_live_to_expired_is_written_as_given(driver, group, save) -> None:
     user, rome = await _nodes(driver, group)
     live = _edge(user, rome)
-    await save(live, driver)
+    await _save_ops(live, driver)
     props = await _stored(driver, live.uuid)
     assert props.get('expired_at') is None and props['invalid_at'] == OWN_END
     assert '_graphiti_save_lock' not in props
@@ -147,7 +164,7 @@ async def test_live_to_expired_is_written_as_given(driver, group, save) -> None:
     assert (props['expired_at'], props['invalid_at']) == (EXPIRED, TRUNCATED)
 
 
-@SAVES
+@STALE_SAVES
 @pytest.mark.parametrize(
     ('incoming', 'kept'),
     [
@@ -164,7 +181,7 @@ async def test_live_to_expired_is_written_as_given(driver, group, save) -> None:
 async def test_stored_expiry_keeps_the_earliest_values(driver, group, save, incoming, kept) -> None:
     user, rome = await _nodes(driver, group)
     live = _edge(user, rome)
-    await save(_expired_copy(live), driver)  # stored: B's truncation and expiry
+    await _save_ops(_expired_copy(live), driver)  # stored: B's truncation and expiry
 
     await save(live.model_copy(update=incoming), driver)
 
@@ -172,12 +189,12 @@ async def test_stored_expiry_keeps_the_earliest_values(driver, group, save, inco
     assert (props['expired_at'], props.get('invalid_at')) == kept
 
 
-@SAVES
+@STALE_SAVES
 @pytest.mark.asyncio
 async def test_stored_expiry_without_an_end_takes_the_incoming_end(driver, group, save) -> None:
     user, rome = await _nodes(driver, group)
     live = _edge(user, rome)
-    await save(live.model_copy(update={'invalid_at': None, 'expired_at': EXPIRED}), driver)
+    await _save_ops(live.model_copy(update={'invalid_at': None, 'expired_at': EXPIRED}), driver)
 
     await save(live, driver)  # stale live copy with its own end
 
@@ -194,25 +211,25 @@ async def test_bulk_batch_with_copies_of_an_expired_edge_stays_expired(
     # make the stored expired edge live (the stored values are read before the batch writes).
     user, rome = await _nodes(driver, group)
     live = _edge(user, rome)
-    await _save_single(_expired_copy(live), driver)
+    await _save_ops(_expired_copy(live), driver)
     expiring = live.model_copy(update={'invalid_at': EARLIER_END, 'expired_at': LATER_EXPIRED})
     batch = [live, expiring] if order == 'stale-first' else [expiring, live]
 
-    await Neo4jEntityEdgeOperations().save_bulk(driver, batch)
+    await driver.entity_edge_ops.save_bulk(driver, batch)
 
     props = await _stored(driver, live.uuid)
     assert props['expired_at'] == EXPIRED
     assert props['invalid_at'] in (EARLIER_END, TRUNCATED)
 
 
-@SAVES
+@STALE_SAVES
 @pytest.mark.asyncio
 async def test_live_save_waits_for_a_concurrent_expiry_and_keeps_it(driver, group, save) -> None:
     # B holds an uncommitted expiry. A's save must take the lock before reading the stored
     # expiry; reading first would see the pre-B value and write the edge back live.
     user, rome = await _nodes(driver, group)
     live = _edge(user, rome)
-    await live.save(driver)
+    await _save_ops(live, driver)
 
     async with driver.client.session() as session:
         tx = await session.begin_transaction()

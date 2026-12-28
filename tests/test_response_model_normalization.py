@@ -1,7 +1,7 @@
-"""Focused tests for fork-native provider response normalization.
+"""Focused tests for provider response normalization.
 
-Covers the native Pydantic before-validators that replace Menhir installers
-#9 (`ExtractedEntity`) and #10 (`NodeResolutions`).
+Covers the native Pydantic before-validators on `ExtractedEntity` and
+`NodeResolutions`.
 """
 
 from typing import Any
@@ -85,7 +85,9 @@ def test_extracted_entity_remaining_entity_field_non_integer_defaults_zero() -> 
 
 def test_extracted_entity_invalid_canonical_name_skips_alias_recovery() -> None:
     with pytest.raises(ValidationError):
-        ExtractedEntity.model_validate({'name': None, 'entity_name': 'rescuer', 'entity_type_id': 1})
+        ExtractedEntity.model_validate(
+            {'name': None, 'entity_name': 'rescuer', 'entity_type_id': 1}
+        )
 
 
 def test_extracted_entity_type_name_wins_over_entity_type() -> None:
@@ -100,7 +102,7 @@ def test_extracted_entity_missing_name_still_raises() -> None:
         ExtractedEntity.model_validate({'entity_type_id': 3, 'type_id': 4})
 
 
-def test_extracted_entity_episode_indices_default_is_upstream_zero() -> None:
+def test_extracted_entity_episode_indices_default_is_zero() -> None:
     entity = ExtractedEntity.model_validate({'name': 'X', 'entity_type_id': 1})
     assert entity.episode_indices == [0]
 
@@ -126,46 +128,55 @@ def test_extracted_entities_container_still_validates() -> None:
     assert [e.name for e in container.extracted_entities] == ['X', 'Entity B']
 
 
-def test_node_resolutions_mixed_rows_normalized() -> None:
+def test_node_resolutions_coerces_text_ids_and_null_fields() -> None:
     payload: dict[str, Any] = {
         'entity_resolutions': [
             {'id': 1, 'name': 'A', 'duplicate_candidate_id': 0},
-            'bare string',
-            None,
-            {'name': 'no id here'},
-            {'id': '7'},
+            {'id': '7', 'name': 'B', 'duplicate_candidate_id': -1},
             {'id': 2, 'name': None, 'duplicate_candidate_id': None},
             {'id': 3, 'name': 'C', 'duplicate_candidate_id': '5'},
-            {'id': 4, 'name': 'D', 'duplicate_candidate_id': 'not-a-number'},
-            {'id': True, 'name': 'Bool id'},
-            {'id': 5, 'name': 'E', 'duplicate_candidate_id': True},
         ]
     }
     result = NodeResolutions.model_validate(payload)
-    assert [
-        (r.id, r.name, r.duplicate_candidate_id) for r in result.entity_resolutions
-    ] == [
+    assert [(r.id, r.name, r.duplicate_candidate_id) for r in result.entity_resolutions] == [
         (1, 'A', 0),
-        (7, '', -1),
+        (7, 'B', -1),
         (2, '', -1),
         (3, 'C', 5),
-        (4, 'D', -1),
-        (5, 'E', -1),
     ]
 
 
-def test_node_resolutions_missing_top_level_yields_empty() -> None:
-    assert NodeResolutions.model_validate({}).entity_resolutions == []
+@pytest.mark.parametrize(
+    'row',
+    [
+        'bare string',
+        None,
+        {'name': 'no id here', 'duplicate_candidate_id': 0},
+        {'id': '7'},
+        {'id': 4, 'name': 'D', 'duplicate_candidate_id': 'candidate 0'},
+        {'id': 4, 'name': 'D'},
+        {'id': True, 'name': 'Bool id', 'duplicate_candidate_id': 0},
+        {'id': 5, 'name': 'E', 'duplicate_candidate_id': True},
+    ],
+)
+def test_node_resolutions_unusable_row_raises(row: Any) -> None:
+    good = {'id': 1, 'name': 'A', 'duplicate_candidate_id': 0}
+    with pytest.raises(ValidationError):
+        NodeResolutions.model_validate({'entity_resolutions': [good, row]})
 
 
-def test_node_resolutions_null_top_level_yields_empty() -> None:
-    assert NodeResolutions.model_validate({'entity_resolutions': None}).entity_resolutions == []
+@pytest.mark.parametrize(
+    'payload',
+    [{}, {'error': 'overloaded'}, {'entity_resolutions': None}, {'entity_resolutions': 'x'}]
+    + [{'entity_resolutions': {'id': 1, 'name': 'X'}}],
+)
+def test_node_resolutions_missing_or_non_list_top_level_raises(payload: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        NodeResolutions.model_validate(payload)
 
 
-def test_node_resolutions_non_sequence_top_level_fails_safe_to_empty() -> None:
-    payload: dict[str, Any] = {'entity_resolutions': {'id': 1, 'name': 'X'}}
-    result = NodeResolutions.model_validate(payload)
-    assert result.entity_resolutions == []
+def test_node_resolutions_empty_list_is_valid() -> None:
+    assert NodeResolutions.model_validate({'entity_resolutions': []}).entity_resolutions == []
 
 
 def test_node_resolutions_valid_order_and_payload_preserved() -> None:
@@ -182,9 +193,7 @@ def test_node_resolutions_valid_order_and_payload_preserved() -> None:
     ]
 
 
-def test_node_resolutions_no_shared_default() -> None:
-    a = NodeResolutions.model_validate({})
-    b = NodeResolutions.model_validate({})
-    assert a.entity_resolutions == []
-    assert b.entity_resolutions == []
+def test_node_resolutions_no_shared_list() -> None:
+    a = NodeResolutions.model_validate({'entity_resolutions': []})
+    b = NodeResolutions.model_validate({'entity_resolutions': []})
     assert a.entity_resolutions is not b.entity_resolutions

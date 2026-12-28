@@ -23,6 +23,7 @@ from graphiti_core.driver.record_parsers import entity_edge_from_record
 from graphiti_core.edges import (
     EntityEdge,
     entity_edge_save_row,
+    reconcile_edge_copies,
     save_entity_edge,
     save_entity_edge_rows,
 )
@@ -51,12 +52,8 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         executor: QueryExecutor,
         edges: list[EntityEdge],
         tx: Transaction | None = None,
-        batch_size: int = 100,  # noqa: ARG002
     ) -> None:
-        # Imported here: the maintenance package imports the drivers.
-        from graphiti_core.utils.maintenance.edge_operations import reconcile_edge_copies
-
-        # Archolith fork: copies of one edge in a batch get one merged state (menhir#262).
+        # Copies of one stored edge in this batch write the same row; repeatable.
         reconcile_edge_copies(edges, [])
         prepared = [entity_edge_save_row(edge) for edge in edges]
         run = tx.run if tx is not None else executor.execute_query
@@ -69,13 +66,13 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         tx: Transaction | None = None,
     ) -> None:
         query = """
-            MATCH (n)-[e:MENTIONS|RELATES_TO|HAS_MEMBER {uuid: $uuid}]->(m)
+            MATCH (n)-[e:MENTIONS|RELATES_TO|HAS_MEMBER {uuid: $uuid, group_id: $group_id}]->(m)
             DELETE e
         """
         if tx is not None:
-            await tx.run(query, uuid=edge.uuid)
+            await tx.run(query, uuid=edge.uuid, group_id=edge.group_id)
         else:
-            await executor.execute_query(query, uuid=edge.uuid)
+            await executor.execute_query(query, uuid=edge.uuid, group_id=edge.group_id)
 
         logger.debug(f'Deleted Edge: {edge.uuid}')
 
@@ -83,29 +80,50 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         uuids: list[str],
+        group_id: str,
         tx: Transaction | None = None,
     ) -> None:
         query = """
             MATCH (n)-[e:MENTIONS|RELATES_TO|HAS_MEMBER]->(m)
-            WHERE e.uuid IN $uuids
+            WHERE e.uuid IN $uuids AND e.group_id = $group_id
             DELETE e
         """
         if tx is not None:
-            await tx.run(query, uuids=uuids)
+            await tx.run(query, uuids=uuids, group_id=group_id)
         else:
-            await executor.execute_query(query, uuids=uuids)
+            await executor.execute_query(query, uuids=uuids, group_id=group_id)
+
+    async def delete_by_group_id(
+        self,
+        executor: QueryExecutor,
+        group_id: str,
+        tx: Transaction | None = None,
+        batch_size: int = 100,  # noqa: ARG002
+    ) -> None:
+        query = """
+            MATCH ()-[r:RELATES_TO]->()
+            WHERE r.group_id = $group_id
+            DELETE r
+        """
+        if tx is not None:
+            await tx.run(query, group_id=group_id)
+        else:
+            await executor.execute_query(query, group_id=group_id)
 
     async def get_by_uuid(
         self,
         executor: QueryExecutor,
         uuid: str,
+        group_id: str,
     ) -> EntityEdge:
         query = """
-            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid}]->(m:Entity)
+            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid, group_id: $group_id}]->(m:Entity)
             RETURN
-            """ + get_entity_edge_return_query(GraphProvider.FALKORDB)
-        records, _, _ = await executor.execute_query(query, uuid=uuid)
+            """
+        query += get_entity_edge_return_query(GraphProvider.FALKORDB)
+        records, _, _ = await executor.execute_query(query, uuid=uuid, group_id=group_id)
         edges = [entity_edge_from_record(r) for r in records]
+        edges = [edge for edge in edges if edge.group_id == group_id]
         if len(edges) == 0:
             raise EdgeNotFoundError(uuid)
         return edges[0]
@@ -114,16 +132,20 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         uuids: list[str],
+        group_id: str,
     ) -> list[EntityEdge]:
         if not uuids:
             return []
         query = """
             MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity)
-            WHERE e.uuid IN $uuids
+            WHERE e.uuid IN $uuids AND e.group_id = $group_id
             RETURN
-            """ + get_entity_edge_return_query(GraphProvider.FALKORDB)
-        records, _, _ = await executor.execute_query(query, uuids=uuids)
-        return [entity_edge_from_record(r) for r in records]
+            """
+        query += get_entity_edge_return_query(GraphProvider.FALKORDB)
+        records, _, _ = await executor.execute_query(query, uuids=uuids, group_id=group_id)
+        edges = [entity_edge_from_record(r) for r in records]
+        edges = [edge for edge in edges if edge.group_id == group_id]
+        return edges
 
     async def get_by_group_ids(
         self,
@@ -131,6 +153,7 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         group_ids: list[str],
         limit: int | None = None,
         uuid_cursor: str | None = None,
+        with_embeddings: bool = False,
     ) -> list[EntityEdge]:
         # For FalkorDB, route each group_id to its own graph database. The
         # namespace/ops path receives the base driver (default_db), so a
@@ -147,7 +170,7 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
                 all_edges: list[EntityEdge] = []
                 for gid in group_ids:
                     partial = await self.get_by_group_ids(
-                        executor.clone(database=gid), [gid], limit, uuid_cursor
+                        executor.clone(database=gid), [gid], limit, uuid_cursor, with_embeddings
                     )
                     all_edges.extend(partial)
                 all_edges.sort(key=lambda e: e.uuid, reverse=True)
@@ -155,8 +178,15 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
                     all_edges = all_edges[:limit]
                 return all_edges
 
-        cursor_clause = 'AND toString(e.uuid) < $uuid' if uuid_cursor else ''
+        cursor_clause = 'AND e.uuid < $uuid' if uuid_cursor else ''
         limit_clause = 'LIMIT $limit' if limit is not None else ''
+        with_embeddings_clause = (
+            """,
+                e.fact_embedding AS fact_embedding
+                """
+            if with_embeddings
+            else ''
+        )
         query = (
             """
             MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity)
@@ -167,6 +197,7 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
             RETURN
             """
             + get_entity_edge_return_query(GraphProvider.FALKORDB)
+            + with_embeddings_clause
             + """
             ORDER BY e.uuid DESC
             """
@@ -185,15 +216,18 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         executor: QueryExecutor,
         source_node_uuid: str,
         target_node_uuid: str,
+        group_id: str,
     ) -> list[EntityEdge]:
         query = """
             MATCH (n:Entity {uuid: $source_node_uuid})-[e:RELATES_TO]->(m:Entity {uuid: $target_node_uuid})
+            WHERE e.group_id = $group_id
             RETURN
             """ + get_entity_edge_return_query(GraphProvider.FALKORDB)
         records, _, _ = await executor.execute_query(
             query,
             source_node_uuid=source_node_uuid,
             target_node_uuid=target_node_uuid,
+            group_id=group_id,
         )
         return [entity_edge_from_record(r) for r in records]
 
@@ -201,24 +235,27 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         node_uuid: str,
+        group_id: str,
     ) -> list[EntityEdge]:
         query = """
             MATCH (n:Entity {uuid: $node_uuid})-[e:RELATES_TO]-(m:Entity)
+            WHERE e.group_id = $group_id
             RETURN
             """ + get_entity_edge_return_query(GraphProvider.FALKORDB)
-        records, _, _ = await executor.execute_query(query, node_uuid=node_uuid)
+        records, _, _ = await executor.execute_query(query, node_uuid=node_uuid, group_id=group_id)
         return [entity_edge_from_record(r) for r in records]
 
     async def load_embeddings(
         self,
         executor: QueryExecutor,
         edge: EntityEdge,
+        group_id: str,
     ) -> None:
         query = """
-            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid}]->(m:Entity)
+            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid, group_id: $group_id}]->(m:Entity)
             RETURN e.fact_embedding AS fact_embedding
         """
-        records, _, _ = await executor.execute_query(query, uuid=edge.uuid)
+        records, _, _ = await executor.execute_query(query, uuid=edge.uuid, group_id=group_id)
         if len(records) == 0:
             raise EdgeNotFoundError(edge.uuid)
         edge.fact_embedding = records[0]['fact_embedding']
@@ -227,15 +264,15 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         edges: list[EntityEdge],
-        batch_size: int = 100,  # noqa: ARG002
+        group_id: str,
     ) -> None:
         uuids = [e.uuid for e in edges]
         query = """
             MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity)
-            WHERE e.uuid IN $edge_uuids
+            WHERE e.uuid IN $edge_uuids AND e.group_id = $group_id
             RETURN DISTINCT e.uuid AS uuid, e.fact_embedding AS fact_embedding
         """
-        records, _, _ = await executor.execute_query(query, edge_uuids=uuids)
+        records, _, _ = await executor.execute_query(query, edge_uuids=uuids, group_id=group_id)
         embedding_map = {r['uuid']: r['fact_embedding'] for r in records}
         for edge in edges:
             if edge.uuid in embedding_map:

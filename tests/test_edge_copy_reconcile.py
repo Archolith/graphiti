@@ -5,34 +5,28 @@ save is a full replace per row. Without reconciliation the last copy saved wins,
 copy can overwrite a copy another mention expired (lost supersession).
 """
 
-import ast
-import inspect
 import logging
-import textwrap
-from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 
-import graphiti_core.graphiti as graphiti_module
 import graphiti_core.utils.maintenance.edge_operations as edge_ops
-from graphiti_core.edge_expiry import EdgeExpiryContext, EdgeExpiryDecision
-from graphiti_core.edges import EntityEdge
-from graphiti_core.graphiti import Graphiti
+from graphiti_core.edge_expiry import EdgeExpiryContext, EdgeExpiryDecision, EdgeExpiryHook
+from graphiti_core.edges import EntityEdge, reconcile_edge_copies
+from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
+from graphiti_core.prompts import default_chat_prompt_library
 from graphiti_core.search.search_config import SearchResults
-from graphiti_core.utils.maintenance.edge_operations import (
-    reconcile_edge_copies,
-    resolve_extracted_edges,
-)
+from graphiti_core.utils.maintenance.edge_operations import resolve_extracted_edges
+from tests.llm_runtime_helpers import make_clients_for
 
 GROUP_ID = 'reconcile_test_group'
-FIXED_NOW = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
-TRIP_START = datetime(2026, 3, 27, tzinfo=timezone.utc)
-TRIP_END = datetime(2026, 4, 1, tzinfo=timezone.utc)
-MILAN_START = datetime(2026, 3, 28, tzinfo=timezone.utc)
+FIXED_NOW = datetime(2026, 10, 8, 12, 0, tzinfo=UTC)
+TRIP_START = datetime(2026, 3, 27, tzinfo=UTC)
+TRIP_END = datetime(2026, 4, 1, tzinfo=UTC)
+MILAN_START = datetime(2026, 3, 28, tzinfo=UTC)
 STORED_UUID = 'stored-rome-trip'
 STORED_ATTRIBUTES = {'source_note': 'fetched'}
 
@@ -131,7 +125,7 @@ def test_end_is_the_earliest_end_not_the_earliest_expired_copys_end():
 
 def test_naive_and_aware_datetimes_compare_as_utc():
     aware = _stored_copy()
-    aware.invalid_at, aware.expired_at = datetime(2026, 3, 29, tzinfo=timezone.utc), FIXED_NOW
+    aware.invalid_at, aware.expired_at = datetime(2026, 3, 29, tzinfo=UTC), FIXED_NOW
     naive = _stored_copy()
     naive.invalid_at, naive.expired_at = datetime(2026, 3, 28), FIXED_NOW
 
@@ -200,7 +194,7 @@ def test_a_uuid_shared_by_different_edges_is_not_reconciled(caplog):
     other.expired_at = FIXED_NOW
     before = (_state(stored), _state(other))
 
-    with caplog.at_level(logging.WARNING, logger=edge_ops.logger.name):
+    with caplog.at_level(logging.WARNING, logger='graphiti_core.edges'):
         reconcile_edge_copies([stored], [other])
 
     assert (_state(stored), _state(other)) == before
@@ -211,6 +205,8 @@ def test_a_uuid_shared_by_different_edges_is_not_reconciled(caplog):
 
 
 class _WorldEndHook:
+    """Answers WORLD_END for every edge with its own ``invalid_at``."""
+
     def __init__(self):
         self.contexts: list[EdgeExpiryContext] = []
 
@@ -219,13 +215,31 @@ class _WorldEndHook:
         return EdgeExpiryDecision.WORLD_END
 
 
-async def _resolve_mentions(
-    monkeypatch, mentions, responses, *, hook, stored_invalid_at: datetime | None = TRIP_END
-):
-    """Resolve ``mentions`` in one batch; each search returns a fresh copy of the stored trip.
+def _clients(llm) -> GraphitiClients:
+    return make_clients_for(
+        llm,
+        library=default_chat_prompt_library,
+        driver=MagicMock(),
+        embedder=MagicMock(),
+        cross_encoder=MagicMock(),
+        tracer=MagicMock(),
+    )
 
-    ``responses`` maps a mention's fact to the dedupe LLM answer for it. Related edges are
-    ``[stored]`` (index 0); invalidation candidates are ``[milan]`` (index 1).
+
+async def _resolve_mentions(
+    monkeypatch,
+    mentions,
+    responses,
+    *,
+    hook: EdgeExpiryHook | None = None,
+    stored_invalid_at: datetime | None = TRIP_END,
+    milan_related: bool = False,
+):
+    """Resolve ``mentions`` in one batch; each search returns fresh copies of the stored trip.
+
+    ``responses`` maps a mention's fact to the dedupe LLM answer for it. With
+    ``milan_related`` the duplicate candidates are ``[stored, milan]`` (index 0 stored, index
+    1 milan); otherwise they are ``[stored]`` (index 0) with milan an invalidation candidate.
     """
 
     async def immediate_gather(*aws, max_coroutines=None):
@@ -233,8 +247,9 @@ async def _resolve_mentions(
 
     milan = _edge('Alice lives in Milan', uuid='milan', valid_at=MILAN_START, invalid_at=None)
 
-    async def fake_search(clients, query, group_ids, config, search_filter, query_vector=None):
-        if search_filter.edge_uuids is not None:
+    async def fake_search(clients, query, *, group_ids, config, search_filter, query_vector=None):
+        pair = search_filter.edge_source_node_uuids is not None
+        if pair and not milan_related:
             return SearchResults(edges=[_stored_copy(stored_invalid_at)])
         return SearchResults(edges=[_stored_copy(stored_invalid_at), milan])
 
@@ -247,12 +262,8 @@ async def _resolve_mentions(
     monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
     monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
     monkeypatch.setattr(edge_ops, '_extract_edge_timestamps', AsyncMock(return_value=None))
-    monkeypatch.setattr(EntityEdge, 'get_between_nodes', AsyncMock(return_value=[]))
     monkeypatch.setattr(edge_ops, 'search', fake_search)
 
-    clients = SimpleNamespace(
-        driver=MagicMock(), llm_client=llm, embedder=MagicMock(), cross_encoder=MagicMock()
-    )
     nodes = [
         EntityNode(uuid='source_uuid', name='Alice', group_id=GROUP_ID, labels=['Entity']),
         EntityNode(uuid='target_uuid', name='Rome', group_id=GROUP_ID, labels=['Entity']),
@@ -267,13 +278,7 @@ async def _resolve_mentions(
         valid_at=FIXED_NOW,
     )
     return await resolve_extracted_edges(
-        clients,  # type: ignore[arg-type]
-        mentions,
-        episode,
-        nodes,
-        {},
-        {},
-        edge_expiry_hook=hook,
+        _clients(llm), mentions, episode, nodes, {}, {}, edge_expiry_hook=hook
     )
 
 
@@ -281,19 +286,39 @@ async def _resolve_two_mentions(
     monkeypatch,
     *,
     contradicting_first: bool,
-    hook,
+    hook: EdgeExpiryHook | None = None,
     stored_invalid_at: datetime | None = TRIP_END,
+    milan_related: bool = False,
 ):
-    """Both mentions restate the stored trip; one also contradicts it with the newer Milan fact."""
-    contradicting = _edge('Alice was in Rome until she moved to Milan', invalid_at=None)
+    """Both mentions restate the stored trip; one also contradicts it with a newer fact.
+
+    With ``milan_related`` the contradicting mention resolves to Milan (index 1) and lists the
+    stored trip in ``contradicted_facts`` (index 0), so the stored trip is truncated by a real
+    contradiction. Otherwise it duplicates the stored trip and contradicts Milan.
+    """
+    contradicting = _edge(
+        'Alice was in Rome until she moved to Milan',
+        valid_at=MILAN_START if milan_related else TRIP_START,
+        invalid_at=None,
+    )
     restating = _edge('Alice had a Rome trip in late March', invalid_at=None)
     mentions = [contradicting, restating] if contradicting_first else [restating, contradicting]
+    contradiction = (
+        {'duplicate_facts': [1], 'contradicted_facts': [0]}
+        if milan_related
+        else {'duplicate_facts': [0], 'contradicted_facts': [1]}
+    )
     responses = {
-        contradicting.fact: {'duplicate_facts': [0], 'contradicted_facts': [1]},
+        contradicting.fact: contradiction,
         restating.fact: {'duplicate_facts': [0], 'contradicted_facts': []},
     }
     return await _resolve_mentions(
-        monkeypatch, mentions, responses, hook=hook, stored_invalid_at=stored_invalid_at
+        monkeypatch,
+        mentions,
+        responses,
+        hook=hook,
+        stored_invalid_at=stored_invalid_at,
+        milan_related=milan_related,
     )
 
 
@@ -303,9 +328,8 @@ def _copies(resolved, invalidated) -> list[EntityEdge]:
 
 @pytest.mark.parametrize('contradicting_first', [True, False])
 async def test_live_restatement_never_overwrites_a_supersession(monkeypatch, contradicting_first):
-    hook = _WorldEndHook()
     resolved, invalidated, new_edges = await _resolve_two_mentions(
-        monkeypatch, contradicting_first=contradicting_first, hook=hook
+        monkeypatch, contradicting_first=contradicting_first, milan_related=True
     )
 
     copies = _copies(resolved, invalidated)
@@ -314,7 +338,6 @@ async def test_live_restatement_never_overwrites_a_supersession(monkeypatch, con
     for edge in copies:
         assert _state(edge) == (FIXED_NOW, MILAN_START, ('episode_0', 'episode_1'))
     assert new_edges == []
-    assert len(hook.contexts) == 2
 
 
 @pytest.mark.parametrize('contradicting_first', [True, False])
@@ -336,11 +359,11 @@ async def test_control_without_reconcile_copies_disagree(monkeypatch, contradict
 async def test_without_hook_an_open_ended_stored_edge_keeps_its_supersession(
     monkeypatch, contradicting_first, reconcile
 ):
-    """Upstream (no hook): one mention truncates the open-ended stored edge, one restates it."""
+    """One mention truncates the open-ended stored edge, one restates it."""
     if not reconcile:
         monkeypatch.setattr(edge_ops, 'reconcile_edge_copies', lambda resolved, invalidated: None)
     resolved, invalidated, _ = await _resolve_two_mentions(
-        monkeypatch, contradicting_first=contradicting_first, hook=None, stored_invalid_at=None
+        monkeypatch, contradicting_first=contradicting_first, stored_invalid_at=None
     )
 
     states = {_state(edge) for edge in _copies(resolved, invalidated)}
@@ -364,9 +387,7 @@ async def test_invalidated_copy_and_restated_copy_merge(monkeypatch, contradicti
         moved.fact: {'duplicate_facts': [], 'contradicted_facts': [0]},
         restating.fact: {'duplicate_facts': [0], 'contradicted_facts': []},
     }
-    resolved, invalidated, new_edges = await _resolve_mentions(
-        monkeypatch, mentions, responses, hook=_WorldEndHook()
-    )
+    resolved, invalidated, new_edges = await _resolve_mentions(monkeypatch, mentions, responses)
 
     resolved_copies = [edge for edge in resolved if edge.uuid == STORED_UUID]
     invalidated_copies = [edge for edge in invalidated if edge.uuid == STORED_UUID]
@@ -375,81 +396,3 @@ async def test_invalidated_copy_and_restated_copy_merge(monkeypatch, contradicti
         assert _state(edge) == (FIXED_NOW, MILAN_START, ('episode_0', 'episode_1'))
         assert edge.attributes == {}
     assert [edge.uuid for edge in new_edges] == [moved.uuid]
-
-
-# --- add_episode_bulk combines episodes before one save ------------------------------------
-
-
-async def test_bulk_reconciles_copies_across_episodes(monkeypatch):
-    """Episode 1 restates the stored trip; episode 2 invalidates it. One combined save."""
-    episodes = [
-        EpisodicNode(
-            uuid=f'episode_{i}',
-            name=f'Episode {i}',
-            group_id=GROUP_ID,
-            source=EpisodeType.message,
-            source_description='desc',
-            content='content',
-            valid_at=FIXED_NOW,
-        )
-        for i in (1, 2)
-    ]
-    live = _stored_copy()
-    live.episodes.append('episode_1')
-    live.attributes = {}
-    live._attributes_resolved = True
-    expired = _stored_copy()
-    expired.invalid_at, expired.expired_at = MILAN_START, FIXED_NOW
-    per_episode = {'episode_1': ([live], [], []), 'episode_2': ([], [expired], [])}
-
-    async def fake_resolve_edges(clients, edges, episode, *args, **kwargs):
-        return per_episode[episode.uuid]
-
-    monkeypatch.setattr(
-        graphiti_module, 'resolve_extracted_nodes', AsyncMock(return_value=([], {}))
-    )
-    monkeypatch.setattr(
-        graphiti_module, 'extract_attributes_from_nodes', AsyncMock(return_value=[])
-    )
-    monkeypatch.setattr(graphiti_module, 'resolve_edge_pointers', lambda edges, uuid_map: edges)
-    monkeypatch.setattr(graphiti_module, 'resolve_extracted_edges', fake_resolve_edges)
-
-    graphiti = object.__new__(Graphiti)
-    graphiti.clients = SimpleNamespace()  # type: ignore[assignment]
-    graphiti.edge_expiry_hook = None
-    graphiti.identity_gate_hook = None
-    graphiti.candidate_filter_hook = None
-    graphiti.node_pre_resolution_hook = None
-
-    _, resolved, invalidated, _ = await graphiti._resolve_nodes_and_edges_bulk(
-        {episode.uuid: [] for episode in episodes},
-        {episode.uuid: [] for episode in episodes},
-        [(episode, []) for episode in episodes],
-        None,
-        None,
-        {},
-        episodes,
-    )
-
-    assert resolved == [live] and invalidated == [expired]
-    for edge in (live, expired):
-        assert _state(edge) == (FIXED_NOW, MILAN_START, ('episode_0', 'episode_1'))
-        assert edge.attributes == {}
-
-
-# --- every multi-result save site reconciles ------------------------------------------------
-
-
-def _calls_reconcile(func) -> bool:
-    tree = ast.parse(textwrap.dedent(inspect.getsource(func)))
-    return any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == 'reconcile_edge_copies'
-        for node in ast.walk(tree)
-    )
-
-
-def test_batch_resolver_and_bulk_combine_reconcile():
-    assert _calls_reconcile(resolve_extracted_edges)
-    assert _calls_reconcile(graphiti_module.Graphiti._resolve_nodes_and_edges_bulk)

@@ -30,6 +30,10 @@ ordinary function arguments for the duration of a single resolution call —
 there is no module-global state, no ``ContextVar``, and no cache, so there is
 no cross-request leakage or reset ordering to reason about.
 
+Scope: the hook runs only in ``add_episode`` (single, non-concurrent
+ingestion). ``add_episode_bulk``, ``add_triplet`` and concurrent ingestion
+refuse a configured hook with ``ValueError`` instead of ignoring it.
+
 Invocation timing: the hook runs exactly once per *valid* LLM-proposed merge,
 after normalized ``NodeResolutions`` are available and before the candidate is
 promoted or any resolved-state, uuid-map, or duplicate-pair mutation happens.
@@ -76,15 +80,14 @@ class IdentityGateContext:
     - ``candidate_id``: the LLM's candidate id (index into the dedupe
       candidate list sent to the LLM for this call).
     - ``episode``: the episode being ingested, when node resolution is
-      episode-bound (``None`` for flows like ``add_triplet`` that resolve
-      nodes without an episode).
+      episode-bound (``None`` when a caller resolves nodes without an
+      episode; ``add_episode`` always passes one).
     - ``previous_episodes``: prior episodes supplied to resolution for
       context; may be empty.
     - ``edges``: request-local extracted/precomputed ``EntityEdge`` evidence
       available at the resolution boundary (e.g. combined-extraction edges for
-      this episode, or the episode's extracted edges in the bulk flow). May be
-      empty when the caller legitimately has no edges yet at node-resolution
-      time (separate-route extraction, ``add_triplet``).
+      this episode). May be empty when the caller legitimately has no edges
+      yet at node-resolution time (separate-route extraction).
     """
 
     extracted_node: EntityNode

@@ -1,15 +1,15 @@
 """Caller-configured preserved edge attributes.
 
 On the LLM resolution path, attributes are recomputed (schema) or cleared (no schema). The
-named keys of the resolved edge are captured first and restored afterwards, before the
-edge-expiry hook runs. The early return and the exact-fact fast path are unchanged, and the
-option is threaded through every resolver call in Graphiti.
+named keys of the resolved edge are captured first and restored afterwards. The early return
+and the exact-fact fast path are unchanged, and the option is threaded only by the serial
+`add_episode` resolver call in Graphiti.
 """
 
 import ast
-from datetime import datetime, timedelta, timezone
+import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid4
 
@@ -17,7 +17,6 @@ import pytest
 from pydantic import BaseModel
 
 import graphiti_core.graphiti as graphiti_module
-import graphiti_core.utils.bulk_utils as bulk_utils
 import graphiti_core.utils.maintenance.edge_operations as edge_ops
 from graphiti_core.cross_encoder import CrossEncoderClient
 from graphiti_core.driver.driver import GraphDriver
@@ -25,17 +24,20 @@ from graphiti_core.edge_expiry import EdgeExpiryContext, EdgeExpiryDecision
 from graphiti_core.edges import EntityEdge
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.graphiti import Graphiti
+from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.llm_client import LLMClient
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
+from graphiti_core.prompts import default_chat_prompt_library
 from graphiti_core.search.search_config import SearchResults
 from graphiti_core.utils.maintenance.edge_operations import (
     preserved_attributes_kwargs,
     resolve_extracted_edge,
     resolve_extracted_edges,
 )
+from tests.llm_runtime_helpers import make_clients_for, make_llm_runtime
 
 GROUP_ID = 'preserved_attributes_group'
-FIXED_NOW = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
+FIXED_NOW = datetime(2026, 10, 8, 12, 0, tzinfo=UTC)
 STORED_UUID = 'stored-rating'
 STORED_FACT = 'Alice rated the Rome hotel'
 PARAPHRASE = 'Alice gave the hotel in Rome a rating'
@@ -108,6 +110,17 @@ def _llm(rating: int = 2) -> MagicMock:
     return llm
 
 
+def _clients(llm: MagicMock) -> GraphitiClients:
+    return make_clients_for(
+        llm,
+        library=default_chat_prompt_library,
+        driver=MagicMock(),
+        embedder=MagicMock(),
+        cross_encoder=MagicMock(),
+        tracer=MagicMock(),
+    )
+
+
 @pytest.fixture(autouse=True)
 def _patch_edge_ops(monkeypatch):
     async def immediate_gather(*aws, max_coroutines=None):
@@ -117,15 +130,14 @@ def _patch_edge_ops(monkeypatch):
     monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
     monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
     monkeypatch.setattr(edge_ops, '_extract_edge_timestamps', AsyncMock(return_value=None))
-    monkeypatch.setattr(EntityEdge, 'get_between_nodes', AsyncMock(return_value=[]))
 
 
 async def _resolve(llm, mention, stored, *, schema=False, **kwargs):
     # No schema = a supplied map with no model for RATED, as resolve_extracted_edges passes.
-    # Upstream 0.31.2 leaves attributes alone when the map is omitted (None) entirely.
+    # A map of None leaves the attributes alone when no duplicate is found.
     edge_types = {'RATED': Rating} if schema else {}
     return await resolve_extracted_edge(
-        llm, mention, [stored], [], _episode(), edge_types, **kwargs
+        _clients(llm), mention, [stored], [], _episode(), edge_types, **kwargs
     )
 
 
@@ -223,7 +235,7 @@ async def test_no_candidates_early_return_is_unchanged(schema):
     edge_types = {'RATED': Rating} if schema else None
 
     resolved, duplicates, invalidated = await resolve_extracted_edge(
-        _llm(),
+        _clients(_llm()),
         new,
         [],
         [],
@@ -247,28 +259,32 @@ NODES = [
 ]
 
 
+def _schema(with_schema: bool) -> tuple[dict[str, type[BaseModel]], dict]:
+    if not with_schema:
+        return {}, {}
+    return {'RATED': Rating}, {('Entity', 'Entity'): ['RATED']}
+
+
 @pytest.mark.parametrize('with_schema', [True, False])
 @pytest.mark.parametrize('exact_first', [True, False])
 async def test_every_copy_of_the_stored_edge_ends_with_the_preserved_keys(
     monkeypatch, exact_first, with_schema
 ):
-    async def fake_search(clients, query, group_ids, config, search_filter, query_vector=None):
+    async def fake_search(clients, query, *, group_ids, config, search_filter, query_vector=None):
         return SearchResults(edges=[_stored()])
 
     monkeypatch.setattr(edge_ops, 'search', fake_search)
-    clients = SimpleNamespace(
-        driver=MagicMock(), llm_client=_llm(), embedder=MagicMock(), cross_encoder=MagicMock()
-    )
+    edge_types, edge_type_map = _schema(with_schema)
     exact, paraphrase = _edge(STORED_FACT), _edge(PARAPHRASE)
     mentions = [exact, paraphrase] if exact_first else [paraphrase, exact]
 
     resolved, invalidated, _ = await resolve_extracted_edges(
-        clients,  # type: ignore[arg-type]
+        _clients(_llm()),
         mentions,
         _episode(),
         NODES,
-        {'RATED': Rating} if with_schema else {},
-        {('Entity', 'Entity'): ['RATED']} if with_schema else {},
+        edge_types,
+        edge_type_map,
         preserved_attributes=PRESERVED,
     )
 
@@ -278,49 +294,48 @@ async def test_every_copy_of_the_stored_edge_ends_with_the_preserved_keys(
     assert [edge.attributes for edge in copies] == [expected, expected]
 
 
+@pytest.mark.parametrize('with_schema', [True, False])
+async def test_two_parallel_resolutions_of_one_stored_edge_both_keep_the_preserved_keys(
+    monkeypatch, with_schema
+):
+    """The bulk entry point refuses the option; its parallel shape still has to hold.
+
+    Two mentions of one stored edge resolve at the same time, each against its own fetched
+    copy. Each call reconciles its copies, so both saved rows carry the caller's keys.
+    """
+
+    async def fake_search(clients, query, *, group_ids, config, search_filter, query_vector=None):
+        return SearchResults(edges=[_stored()])
+
+    monkeypatch.setattr(edge_ops, 'search', fake_search)
+    edge_types, edge_type_map = _schema(with_schema)
+    clients = _clients(_llm())
+
+    async def resolve_one(index: int) -> list[EntityEdge]:
+        resolved, invalidated, _ = await resolve_extracted_edges(
+            clients,
+            [_edge(PARAPHRASE)],
+            _episode(index),
+            NODES,
+            edge_types,
+            edge_type_map,
+            preserved_attributes=PRESERVED,
+        )
+        return [edge for edge in resolved + invalidated if edge.uuid == STORED_UUID]
+
+    first, second = await asyncio.gather(resolve_one(1), resolve_one(2))
+
+    copies = [*first, *second]
+    assert len(copies) == 2
+    assert len({id(edge) for edge in copies}) == 2  # separate objects, both saved
+    expected = {'rating': 2, **KEPT} if with_schema else KEPT
+    assert [edge.attributes for edge in copies] == [expected, expected]
+
+
 # --- dedupe_edges_bulk ----------------------------------------------------------------------
-
-
-async def _run_bulk(monkeypatch, **kwargs) -> list[dict]:
-    captured: list[dict] = []
-
-    async def fake_embeddings(embedder, edges):
-        for edge in edges:
-            edge.fact_embedding = [0.1, 0.2, 0.3]
-
-    async def fake_resolve_extracted_edge(*args, **call_kwargs):
-        captured.append(call_kwargs)
-        return args[1], [], []
-
-    monkeypatch.setattr(bulk_utils, 'create_entity_edge_embeddings', fake_embeddings)
-    monkeypatch.setattr(bulk_utils, 'resolve_extracted_edge', fake_resolve_extracted_edge)
-    clients = SimpleNamespace(llm_client=MagicMock(), embedder=MagicMock())
-
-    await bulk_utils.dedupe_edges_bulk(
-        clients,  # type: ignore[arg-type]
-        [[_edge(PARAPHRASE)]],
-        [(_episode(), [])],
-        [],
-        {},
-        {},
-        **kwargs,
-    )
-    return captured
-
-
-async def test_dedupe_edges_bulk_forwards_preserved_attributes(monkeypatch):
-    captured = await _run_bulk(monkeypatch, preserved_attributes=PRESERVED)
-
-    assert len(captured) == 1
-    assert captured[0].get('preserved_attributes') == PRESERVED
-
-
-async def test_dedupe_edges_bulk_forwards_nothing_when_empty(monkeypatch):
-    captured = await _run_bulk(monkeypatch)
-
-    assert len(captured) == 1
-    # Either absent or an empty set is acceptable; a non-empty value is not.
-    assert captured[0].get('preserved_attributes', frozenset()) == frozenset()
+# The fork's two dedupe_edges_bulk forwarding tests have no 1.0.1 counterpart: bulk does not
+# forward the option. The refusals of a non-empty option by add_episode_bulk, add_triplet and
+# concurrent ingestion are covered in tests/ingestion/test_concurrent_ingestion_fork_guard.py.
 
 
 # --- preserved_attributes_kwargs ------------------------------------------------------------
@@ -337,10 +352,29 @@ def test_preserved_attributes_kwargs_non_empty_names_the_parameter():
 # --- Graphiti call sites and constructor ----------------------------------------------------
 
 _RESOLVER_CALLS = {'resolve_extracted_edge', 'resolve_extracted_edges', 'dedupe_edges_bulk'}
+_SERIAL_ADD_EPISODE_CALL_SITE = '_extract_and_resolve_edges'
 
 
 def _call_name(func: ast.expr) -> str | None:
     return func.id if isinstance(func, ast.Name) else getattr(func, 'attr', None)
+
+
+def _graphiti_resolver_calls() -> tuple[ast.Module, list[ast.Call]]:
+    tree = ast.parse(Path(graphiti_module.__file__).read_text(encoding='utf-8'))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and _call_name(node.func) in _RESOLVER_CALLS
+    ]
+    return tree, calls
+
+
+def _function_span(tree: ast.Module, name: str) -> tuple[int, int]:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            assert node.end_lineno is not None
+            return node.lineno, node.end_lineno
+    raise AssertionError(f'graphiti.py has no function {name}')
 
 
 def _threads_preserved_kwargs(call: ast.Call) -> bool:
@@ -353,34 +387,34 @@ def _threads_preserved_kwargs(call: ast.Call) -> bool:
     )
 
 
-def test_every_graphiti_resolver_call_threads_preserved_attributes():
-    path = Path(graphiti_module.__file__)
-    tree = ast.parse(path.read_text(encoding='utf-8'))
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and _call_name(node.func) in _RESOLVER_CALLS
-    ]
+def _passes_preserved_by_keyword(call: ast.Call) -> bool:
+    return any(keyword.arg == 'preserved_attributes' for keyword in call.keywords)
+
+
+def test_only_the_serial_add_episode_call_threads_preserved_attributes():
+    """Every entry point but serial add_episode refuses the option, so only it forwards it."""
+    tree, calls = _graphiti_resolver_calls()
+    threaded = [call for call in calls if _threads_preserved_kwargs(call)]
 
     assert len(calls) >= 4
-    missing = [call.lineno for call in calls if not _threads_preserved_kwargs(call)]
-    assert missing == []
+    assert len(threaded) == 1
+    assert [call.lineno for call in calls if _passes_preserved_by_keyword(call)] == []
+    start, end = _function_span(tree, _SERIAL_ADD_EPISODE_CALL_SITE)
+    assert start <= threaded[0].lineno <= end
 
 
 def test_the_call_site_guard_rejects_an_unthreaded_call():
     good = ast.parse('f(a, **preserved_attributes_kwargs(self.x))').body[0].value  # type: ignore
     bad = ast.parse('f(a, **edge_expiry_kwargs(self.x))').body[0].value  # type: ignore
-    literal = ast.parse('f(a, preserved_attributes=self.x)').body[0].value  # type: ignore
 
     assert _threads_preserved_kwargs(good)
     assert not _threads_preserved_kwargs(bad)
-    assert not _threads_preserved_kwargs(literal)
 
 
 def _make_graphiti(**kwargs) -> Graphiti:
     return Graphiti(
         graph_driver=Mock(spec=GraphDriver),
-        llm_client=Mock(spec=LLMClient),
+        llm_runtime=make_llm_runtime(Mock(spec=LLMClient)),
         embedder=Mock(spec=EmbedderClient),
         cross_encoder=Mock(spec=CrossEncoderClient),
         **kwargs,
@@ -405,7 +439,7 @@ def test_graphiti_rejects_invalid_preserved_attributes(value):
 
 
 def test_graphiti_class_default_is_empty():
-    assert object.__new__(Graphiti).preserved_edge_attributes == frozenset()
+    assert Graphiti.__new__(Graphiti).preserved_edge_attributes == frozenset()
 
 
 # --- review fixes: echo, new edge, None attributes ------------------------------------------
@@ -513,16 +547,14 @@ def _passes_self_preserved(call: ast.Call) -> bool:
     return False
 
 
-def test_every_graphiti_resolver_call_passes_exactly_the_instance_option():
-    tree = ast.parse(Path(graphiti_module.__file__).read_text(encoding='utf-8'))
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and _call_name(node.func) in _RESOLVER_CALLS
-    ]
+def test_the_serial_add_episode_call_passes_exactly_the_instance_option():
+    tree, calls = _graphiti_resolver_calls()
+    strict = [call for call in calls if _passes_self_preserved(call)]
 
     assert len(calls) >= 4
-    assert [call.lineno for call in calls if not _passes_self_preserved(call)] == []
+    assert len(strict) == 1
+    start, end = _function_span(tree, _SERIAL_ADD_EPISODE_CALL_SITE)
+    assert start <= strict[0].lineno <= end
 
 
 @pytest.mark.parametrize(
@@ -565,68 +597,18 @@ def test_graphiti_rejects_whitespace_only_names(value):
 
 
 @pytest.mark.parametrize('value', ['abc', [1]])
-def test_invalid_preserved_attributes_fail_before_any_driver_is_created(monkeypatch, value):
-    driver_class = Mock()
-    monkeypatch.setattr(graphiti_module, 'Neo4jDriver', driver_class)
+def test_invalid_preserved_attributes_fail_before_any_client_is_created(monkeypatch, value):
+    # 1.0.1 takes a ready driver, so the first client a construction would create is the
+    # default LLM provider of the runtime; validation has to fail before that.
+    openai_client = Mock()
+    monkeypatch.setattr(graphiti_module, 'OpenAIClient', openai_client)
 
     with pytest.raises(TypeError):
         Graphiti(
-            uri='bolt://x',
-            user='u',
-            password='p',
-            llm_client=Mock(spec=LLMClient),
+            graph_driver=Mock(spec=GraphDriver),
             embedder=Mock(spec=EmbedderClient),
             cross_encoder=Mock(spec=CrossEncoderClient),
             preserved_edge_attributes=value,
         )
 
-    driver_class.assert_not_called()
-
-
-# --- review fixes: cross-episode bulk --------------------------------------------------------
-
-
-@pytest.mark.parametrize('paraphrase_first', [True, False])
-async def test_bulk_episodes_keep_the_preserved_keys_on_every_copy(monkeypatch, paraphrase_first):
-    """add_episode_bulk: one episode paraphrases the stored edge, another states it exactly.
-    Real per-episode resolution and cross-episode reconcile; both copies keep the stamp."""
-
-    async def fake_search(clients, query, group_ids, config, search_filter, query_vector=None):
-        return SearchResults(edges=[_stored()])
-
-    monkeypatch.setattr(edge_ops, 'search', fake_search)
-    monkeypatch.setattr(
-        graphiti_module, 'resolve_extracted_nodes', AsyncMock(return_value=([], {}))
-    )
-    monkeypatch.setattr(
-        graphiti_module, 'extract_attributes_from_nodes', AsyncMock(return_value=NODES)
-    )
-    clients = SimpleNamespace(
-        driver=MagicMock(), llm_client=_llm(), embedder=MagicMock(), cross_encoder=MagicMock()
-    )
-    episodes = [_episode(1), _episode(2)]
-    first, second = _edge(PARAPHRASE), _edge(STORED_FACT)
-    if not paraphrase_first:
-        first, second = second, first
-
-    graphiti = object.__new__(Graphiti)
-    graphiti.clients = clients  # type: ignore[assignment]
-    graphiti.edge_expiry_hook = None
-    graphiti.identity_gate_hook = None
-    graphiti.candidate_filter_hook = None
-    graphiti.node_pre_resolution_hook = None
-    graphiti.preserved_edge_attributes = PRESERVED
-
-    _, resolved, invalidated, _ = await graphiti._resolve_nodes_and_edges_bulk(
-        {episode.uuid: [] for episode in episodes},
-        {'episode_1': [first], 'episode_2': [second]},
-        [(episode, []) for episode in episodes],
-        None,
-        {},
-        {},
-        episodes,
-    )
-
-    copies = [edge for edge in resolved + invalidated if edge.uuid == STORED_UUID]
-    assert len(copies) == 2
-    assert [edge.attributes for edge in copies] == [KEPT, KEPT]
+    openai_client.assert_not_called()

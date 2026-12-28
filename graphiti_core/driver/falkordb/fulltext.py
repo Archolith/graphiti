@@ -2,10 +2,44 @@
 
 import re
 
-from graphiti_core.driver.falkordb import STOPWORDS
 from graphiti_core.helpers import validate_group_ids
 
 MAX_QUERY_LENGTH = 128
+STOPWORDS = [
+    'a',
+    'is',
+    'the',
+    'an',
+    'and',
+    'are',
+    'as',
+    'at',
+    'be',
+    'but',
+    'by',
+    'for',
+    'if',
+    'in',
+    'into',
+    'it',
+    'no',
+    'not',
+    'of',
+    'on',
+    'or',
+    'such',
+    'that',
+    'their',
+    'then',
+    'there',
+    'these',
+    'they',
+    'this',
+    'to',
+    'was',
+    'will',
+    'with',
+]
 
 # FalkorDB separator characters that break text into tokens.
 _SEPARATOR_MAP = str.maketrans(
@@ -64,8 +98,7 @@ def build_falkor_fulltext_query(
     validate_group_ids(group_ids)
 
     group_filter = ''
-    # The empty group has no searchable token. Keep the entire scope in
-    # Cypher for mixed lists too, or the prefilter would discard default rows.
+    # A RediSearch clause for '' matches nothing; the Cypher group filter still scopes results.
     if group_ids and '' not in group_ids:
         escaped_group_ids = [f'"{_escape_fulltext_group_id(group_id)}"' for group_id in group_ids]
         group_filter = f'(@group_id:{"|".join(escaped_group_ids)})'
@@ -73,7 +106,7 @@ def build_falkor_fulltext_query(
     filtered_words = [
         word
         for word in sanitize_falkor_fulltext_query(query).split()
-        if word.lower() not in STOPWORDS
+        if word.lower() not in STOPWORDS and word.strip('_')
     ]
     if not filtered_words:
         return ''

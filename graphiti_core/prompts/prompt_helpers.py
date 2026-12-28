@@ -28,12 +28,18 @@ _SAMPLED_HEAD_LENGTH = 8
 _MERGE_LINEAGE_KEYS = frozenset({'merge_audit', 'merged_from', 'last_merge_op_id'})
 
 
-def without_merge_lineage(attributes: dict[str, Any]) -> dict[str, Any]:
-    """Return a copy of an attributes dict without merge-lineage keys.
+def attributes_for_prompt(attributes: dict[str, Any]) -> dict[str, Any]:
+    """Return a new attributes dict for a prompt: no merge lineage, keys in sorted order.
 
-    For prompt contexts that are not rendered through ``to_prompt_json``.
+    Neo4j and FalkorDB return stored properties in different orders, so the same data produced
+    different prompts (and different model answers). Sorting makes the text a function of the
+    data alone. The input is never mutated.
     """
-    return {key: value for key, value in attributes.items() if key not in _MERGE_LINEAGE_KEYS}
+    return {
+        key: attributes[key]
+        for key in sorted(attributes, key=str)
+        if key not in _MERGE_LINEAGE_KEYS
+    }
 
 
 def _looks_like_embedding_vector(value: Any) -> bool:
@@ -107,29 +113,20 @@ def _normalize(value: Any) -> Any:
     return _convert_value(value)
 
 
-def to_prompt_json(data: Any, ensure_ascii: bool = False, indent: int | None = None) -> str:
+def to_prompt_json(data: Any) -> str:
     """
     Serialize data to JSON for use in prompts.
 
+    Embedding vectors and merge lineage (``merge_audit``, ``merged_from``,
+    ``last_merge_op_id``) are removed before serialization so prompts stay small: dict entries
+    whose string key ends with ``_embedding`` are dropped, as are list/tuple values longer than
+    64 items whose first eight items are numbers (bool excluded). Temporal and other
+    non-JSON-native values are converted via ``isoformat``/``iso_format``/``to_native`` and
+    ultimately ``str``. Non-ASCII characters are preserved. The input is never mutated.
+
     Args:
         data: The data to serialize
-        ensure_ascii: If True, escape non-ASCII characters. If False (default), preserve them.
-        indent: Number of spaces for indentation. Defaults to None (minified).
-
     Returns:
         JSON string representation of the data
-
-    Notes:
-        By default (ensure_ascii=False), non-ASCII characters (e.g., Korean, Japanese, Chinese)
-        are preserved in their original form in the prompt, making them readable
-        in LLM logs and improving model understanding.
-
-        Embedding vectors and merge lineage (``merge_audit``, ``merged_from``,
-        ``last_merge_op_id``) are removed before serialization so prompts stay small:
-        dict entries whose string key ends with ``_embedding`` are dropped, as are
-        list/tuple values longer than 64 items whose first eight items are numbers
-        (bool excluded). Temporal and other non-JSON-native values are converted
-        via ``isoformat``/``iso_format``/``to_native`` and ultimately ``str``.
-        The input data is never mutated.
     """
-    return json.dumps(_normalize(data), ensure_ascii=ensure_ascii, indent=indent)
+    return json.dumps(_normalize(data), ensure_ascii=False)

@@ -14,8 +14,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import json
 import logging
-from abc import ABC, abstractmethod
+from abc import ABC
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from enum import Enum
@@ -25,33 +26,11 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
-from typing_extensions import LiteralString
 
-from graphiti_core.driver.driver import (
-    GraphDriver,
-    GraphProvider,
-)
 from graphiti_core.embedder import EmbedderClient
-from graphiti_core.errors import NodeNotFoundError
-from graphiti_core.graph_queries import range_operand
 from graphiti_core.helpers import (
-    SAFE_CYPHER_IDENTIFIER_PATTERN,
-    get_default_group_id,
     parse_db_date,
     validate_node_labels,
-)
-from graphiti_core.models.nodes.node_db_queries import (
-    COMMUNITY_NODE_RETURN,
-    COMMUNITY_NODE_RETURN_NEPTUNE,
-    EPISODIC_NODE_RETURN,
-    EPISODIC_NODE_RETURN_NEPTUNE,
-    SAGA_NODE_RETURN,
-    SAGA_NODE_RETURN_NEPTUNE,
-    get_community_node_save_query,
-    get_entity_node_return_query,
-    get_entity_node_save_query,
-    get_episode_node_save_query,
-    get_saga_node_save_query,
 )
 from graphiti_core.utils.datetime_utils import utc_now
 
@@ -114,42 +93,6 @@ class Node(BaseModel, ABC):
         validate_node_labels(value)
         return value
 
-    @abstractmethod
-    async def save(self, driver: GraphDriver): ...
-
-    async def delete(self, driver: GraphDriver):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.node_delete(self, driver)
-            except NotImplementedError:
-                pass
-
-        match driver.provider:
-            case GraphProvider.NEO4J:
-                records, _, _ = await driver.execute_query(
-                    """
-                    MATCH (n {uuid: $uuid})
-                    WHERE n:Entity OR n:Episodic OR n:Community
-                    OPTIONAL MATCH (n)-[r]-()
-                    WITH collect(r.uuid) AS edge_uuids, n
-                    DETACH DELETE n
-                    RETURN edge_uuids
-                    """,
-                    uuid=self.uuid,
-                )
-
-            case _:  # FalkorDB, Neptune
-                for label in ['Entity', 'Episodic', 'Community']:
-                    await driver.execute_query(
-                        f"""
-                        MATCH (n:{label} {{uuid: $uuid}})
-                        DETACH DELETE n
-                        """,
-                        uuid=self.uuid,
-                    )
-
-        logger.debug(f'Deleted Node: {self.uuid}')
-
     def __hash__(self):
         return hash(self.uuid)
 
@@ -157,93 +100,6 @@ class Node(BaseModel, ABC):
         if isinstance(other, Node):
             return self.uuid == other.uuid
         return False
-
-    @classmethod
-    async def delete_by_group_id(cls, driver: GraphDriver, group_id: str, batch_size: int = 100):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.node_delete_by_group_id(
-                    cls, driver, group_id, batch_size
-                )
-            except NotImplementedError:
-                pass
-
-        match driver.provider:
-            case GraphProvider.NEO4J:
-                async with driver.session() as session:
-                    await session.run(
-                        """
-                        MATCH (n:Entity|Episodic|Community {group_id: $group_id})
-                        CALL (n) {
-                            DETACH DELETE n
-                        } IN TRANSACTIONS OF $batch_size ROWS
-                        """,
-                        group_id=group_id,
-                        batch_size=batch_size,
-                    )
-
-            case _:  # FalkorDB, Neptune
-                for label in ['Entity', 'Episodic', 'Community']:
-                    await driver.execute_query(
-                        f"""
-                        MATCH (n:{label} {{group_id: $group_id}})
-                        DETACH DELETE n
-                        """,
-                        group_id=group_id,
-                    )
-
-    @classmethod
-    async def delete_by_uuids(cls, driver: GraphDriver, uuids: list[str], batch_size: int = 100):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.node_delete_by_uuids(
-                    cls, driver, uuids, group_id=None, batch_size=batch_size
-                )
-            except NotImplementedError:
-                pass
-
-        match driver.provider:
-            case GraphProvider.FALKORDB:
-                for label in ['Entity', 'Episodic', 'Community']:
-                    await driver.execute_query(
-                        f"""
-                        MATCH (n:{label})
-                        WHERE n.uuid IN $uuids
-                        DETACH DELETE n
-                        """,
-                        uuids=uuids,
-                    )
-            case _:  # Neo4J, Neptune
-                async with driver.session() as session:
-                    # Collect all edge UUIDs before deleting nodes
-                    await session.run(
-                        """
-                        MATCH (n:Entity|Episodic|Community)
-                        WHERE n.uuid IN $uuids
-                        MATCH (n)-[r]-()
-                        RETURN collect(r.uuid) AS edge_uuids
-                        """,
-                        uuids=uuids,
-                    )
-
-                    # Now delete the nodes in batches
-                    await session.run(
-                        """
-                        MATCH (n:Entity|Episodic|Community)
-                        WHERE n.uuid IN $uuids
-                        CALL (n) {
-                            DETACH DELETE n
-                        } IN TRANSACTIONS OF $batch_size ROWS
-                        """,
-                        uuids=uuids,
-                        batch_size=batch_size,
-                    )
-
-    @classmethod
-    async def get_by_uuid(cls, driver: GraphDriver, uuid: str): ...
-
-    @classmethod
-    async def get_by_uuids(cls, driver: GraphDriver, uuids: list[str]): ...
 
 
 class EpisodicNode(Node):
@@ -261,245 +117,6 @@ class EpisodicNode(Node):
         description='customer-defined metadata key-value pairs for filtering',
         default=None,
     )
-
-    async def save(self, driver: GraphDriver):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.episodic_node_save(self, driver)
-            except NotImplementedError:
-                pass
-
-        episode_args = {
-            'uuid': self.uuid,
-            'name': self.name,
-            'group_id': self.group_id,
-            'source_description': self.source_description,
-            'content': self.content,
-            'entity_edges': self.entity_edges,
-            'created_at': self.created_at,
-            'valid_at': self.valid_at,
-            'source': self.source.value,
-        }
-
-        result = await driver.execute_query(
-            get_episode_node_save_query(driver.provider), **episode_args
-        )
-
-        logger.debug(f'Saved Node to Graph: {self.uuid}')
-
-        return result
-
-    @classmethod
-    async def get_by_uuid(cls, driver: GraphDriver, uuid: str, group_id: str | None = None):
-        """Get an episode by UUID.
-
-        Parameters
-        ----------
-        driver : GraphDriver
-            The graph driver.
-        uuid : str
-            The episode UUID.
-        group_id : str | None
-            If set, the episode must belong to this group or NodeNotFoundError is raised.
-            If None, the lookup does not check the group.
-
-        Raises
-        ------
-        NodeNotFoundError
-            If the episode is not found in the selected group.
-        """
-        if driver.graph_operations_interface:
-            try:
-                episode = await driver.graph_operations_interface.episodic_node_get_by_uuid(
-                    cls, driver, uuid
-                )
-            except NotImplementedError:
-                pass
-            else:
-                if group_id is not None and episode.group_id != group_id:
-                    raise NodeNotFoundError(uuid)
-                return episode
-
-        group_filter: LiteralString = 'WHERE e.group_id = $group_id' if group_id is not None else ''
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (e:Episodic {uuid: $uuid})
-            """
-            + group_filter
-            + """
-            RETURN
-            """
-            + (
-                EPISODIC_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else EPISODIC_NODE_RETURN
-            ),
-            uuid=uuid,
-            group_id=group_id,
-            routing_='r',
-        )
-
-        episodes = [get_episodic_node_from_record(record) for record in records]
-        if group_id is not None:
-            episodes = [episode for episode in episodes if episode.group_id == group_id]
-
-        if len(episodes) == 0:
-            raise NodeNotFoundError(uuid)
-
-        return episodes[0]
-
-    @classmethod
-    async def get_by_uuids(
-        cls,
-        driver: GraphDriver,
-        uuids: list[str],
-        group_id: str | None = None,
-        *,
-        require_all: bool = False,
-    ):
-        """Get episodes by UUID.
-
-        Parameters
-        ----------
-        driver : GraphDriver
-            The graph driver.
-        uuids : list[str]
-            The episode UUIDs.
-        group_id : str | None
-            If set, episodes in other groups are excluded. If None, no group check is performed.
-        require_all : bool
-            If True, raise NodeNotFoundError for the first UUID not found in the selected group.
-            If False, skip missing UUIDs.
-        """
-        if driver.graph_operations_interface:
-            try:
-                episodes = await driver.graph_operations_interface.episodic_node_get_by_uuids(
-                    cls, driver, uuids
-                )
-            except NotImplementedError:
-                pass
-            else:
-                if group_id is not None:
-                    episodes = [episode for episode in episodes if episode.group_id == group_id]
-                if require_all:
-                    found_uuids = {episode.uuid for episode in episodes}
-                    for uuid in uuids:
-                        if uuid not in found_uuids:
-                            raise NodeNotFoundError(uuid)
-                return episodes
-
-        group_filter: LiteralString = 'AND e.group_id = $group_id' if group_id is not None else ''
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (e:Episodic)
-            WHERE e.uuid IN $uuids
-            """
-            + group_filter
-            + """
-            RETURN DISTINCT
-            """
-            + (
-                EPISODIC_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else EPISODIC_NODE_RETURN
-            ),
-            uuids=uuids,
-            group_id=group_id,
-            routing_='r',
-        )
-
-        episodes = [get_episodic_node_from_record(record) for record in records]
-        if group_id is not None:
-            episodes = [episode for episode in episodes if episode.group_id == group_id]
-
-        if require_all:
-            found_uuids = {episode.uuid for episode in episodes}
-            for uuid in uuids:
-                if uuid not in found_uuids:
-                    raise NodeNotFoundError(uuid)
-
-        return episodes
-
-    @classmethod
-    async def get_by_group_ids(
-        cls,
-        driver: GraphDriver,
-        group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-    ):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.episodic_node_get_by_group_ids(
-                    cls, driver, group_ids, limit, uuid_cursor
-                )
-            except NotImplementedError:
-                pass
-
-        cursor_query: str = (
-            f'AND {range_operand("e.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
-        )
-        limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (e:Episodic)
-            WHERE e.group_id IN $group_ids
-            """
-            + cursor_query
-            + """
-            RETURN DISTINCT
-            """
-            + (
-                EPISODIC_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else EPISODIC_NODE_RETURN
-            )
-            + """
-            ORDER BY uuid DESC
-            """
-            + limit_query,
-            group_ids=group_ids,
-            uuid=uuid_cursor,
-            limit=limit,
-            routing_='r',
-        )
-
-        episodes = [get_episodic_node_from_record(record) for record in records]
-
-        return episodes
-
-    @classmethod
-    async def get_by_entity_node_uuid(cls, driver: GraphDriver, entity_node_uuid: str):
-        if driver.graph_operations_interface:
-            try:
-                return (
-                    await driver.graph_operations_interface.episodic_node_get_by_entity_node_uuid(
-                        cls, driver, entity_node_uuid
-                    )
-                )
-            except NotImplementedError:
-                pass
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (e:Episodic)-[r:MENTIONS]->(n:Entity {uuid: $entity_node_uuid})
-            RETURN DISTINCT
-            """
-            + (
-                EPISODIC_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else EPISODIC_NODE_RETURN
-            ),
-            entity_node_uuid=entity_node_uuid,
-            routing_='r',
-        )
-
-        episodes = [get_episodic_node_from_record(record) for record in records]
-
-        return episodes
 
 
 class EntityNode(Node):
@@ -533,311 +150,10 @@ class EntityNode(Node):
 
         return self.name_embedding
 
-    async def load_name_embedding(self, driver: GraphDriver):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.node_load_embeddings(self, driver)
-            except NotImplementedError:
-                pass
-
-        if driver.provider == GraphProvider.NEPTUNE:
-            query: LiteralString = """
-                MATCH (n:Entity {uuid: $uuid})
-                RETURN [x IN split(n.name_embedding, ",") | toFloat(x)] as name_embedding
-            """
-
-        else:
-            query: LiteralString = """
-                MATCH (n:Entity {uuid: $uuid})
-                RETURN n.name_embedding AS name_embedding
-            """
-        records, _, _ = await driver.execute_query(
-            query,
-            uuid=self.uuid,
-            routing_='r',
-        )
-
-        if len(records) == 0:
-            raise NodeNotFoundError(self.uuid)
-
-        self.name_embedding = records[0]['name_embedding']
-
-    async def save(self, driver: GraphDriver):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.node_save(self, driver)
-            except NotImplementedError:
-                pass
-
-        entity_data: dict[str, Any] = {
-            'uuid': self.uuid,
-            'name': self.name,
-            'name_embedding': self.name_embedding,
-            'group_id': self.group_id,
-            'summary': self.summary,
-            'created_at': self.created_at,
-        }
-
-        for k, v in (self.attributes or {}).items():
-            if k not in entity_data:
-                entity_data[k] = v
-        labels = ':'.join(self.labels + ['Entity'])
-
-        result = await driver.execute_query(
-            get_entity_node_save_query(driver.provider, labels),
-            entity_data=entity_data,
-        )
-
-        logger.debug(f'Saved Node to Graph: {self.uuid}')
-
-        return result
-
-    @classmethod
-    async def get_by_uuid(cls, driver: GraphDriver, uuid: str):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.node_get_by_uuid(cls, driver, uuid)
-            except NotImplementedError:
-                pass
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (n:Entity {uuid: $uuid})
-            RETURN
-            """
-            + get_entity_node_return_query(driver.provider),
-            uuid=uuid,
-            routing_='r',
-        )
-
-        nodes = [get_entity_node_from_record(record, driver.provider) for record in records]
-
-        if len(nodes) == 0:
-            raise NodeNotFoundError(uuid)
-
-        return nodes[0]
-
-    @classmethod
-    async def get_by_uuids(cls, driver: GraphDriver, uuids: list[str], group_id: str | None = None):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.node_get_by_uuids(
-                    cls, driver, uuids, group_id
-                )
-            except NotImplementedError:
-                pass
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (n:Entity)
-            WHERE n.uuid IN $uuids
-            RETURN
-            """
-            + get_entity_node_return_query(driver.provider),
-            uuids=uuids,
-            routing_='r',
-        )
-
-        nodes = [get_entity_node_from_record(record, driver.provider) for record in records]
-
-        return nodes
-
-    @classmethod
-    async def get_by_names(
-        cls,
-        driver: GraphDriver,
-        names: list[str],
-        group_ids: list[str],
-    ):
-        if not names or not group_ids:
-            return []
-
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.node_get_by_names(
-                    cls, driver, names, group_ids
-                )
-            except NotImplementedError:
-                pass
-
-        unique_names = sorted({name for name in names if name})
-        unique_group_ids = sorted({group_id for group_id in group_ids if group_id is not None})
-        if not unique_names or not unique_group_ids:
-            return []
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (n:Entity)
-            WHERE n.group_id IN $group_ids
-            AND n.name IN $names
-            RETURN
-            """
-            + get_entity_node_return_query(driver.provider)
-            + """
-            ORDER BY n.uuid ASC
-            """,
-            names=unique_names,
-            group_ids=unique_group_ids,
-            routing_='r',
-        )
-
-        nodes = [get_entity_node_from_record(record, driver.provider) for record in records]
-
-        return nodes
-
-    @classmethod
-    async def get_by_attribute_values(
-        cls,
-        driver: GraphDriver,
-        group_id: str,
-        attributes: dict[str, Any],
-        labels: list[str] | None = None,
-        limit: int = NODE_DEDUP_CANDIDATE_LIMIT,
-    ) -> list['EntityNode']:
-        """Retrieve nodes by attributes. Neptune does not support this lookup."""
-        if not attributes:
-            return []
-
-        property_names = list(attributes)
-        for property_name in property_names:
-            if not SAFE_CYPHER_IDENTIFIER_PATTERN.fullmatch(property_name):
-                raise ValueError(f'Invalid attribute name: {property_name}')
-
-        node_labels = list(labels or [])
-        validate_node_labels(node_labels)
-        filtered_labels = [label for label in node_labels if label != 'Entity']
-        label_query = ''.join(f':{label}' for label in filtered_labels)
-
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.node_get_by_attribute_values(
-                    cls,
-                    driver,
-                    group_id,
-                    attributes,
-                    node_labels,
-                    limit,
-                )
-            except NotImplementedError:
-                pass
-
-        if driver.provider not in (GraphProvider.NEO4J, GraphProvider.FALKORDB):
-            raise NotImplementedError(
-                f'Attribute lookup is not supported for {driver.provider.value}'
-            )
-
-        attribute_conditions = [
-            f'AND n.`{property_name}` = $attribute_{index}'
-            for index, property_name in enumerate(property_names)
-        ]
-        query = (
-            f"""
-            MATCH (n:Entity{label_query})
-            WHERE n.group_id = $group_id
-            {' '.join(attribute_conditions)}
-            RETURN
-            """
-            + get_entity_node_return_query(driver.provider)
-            + """
-            ORDER BY n.uuid ASC
-            LIMIT $limit
-            """
-        )
-        parameters = {
-            f'attribute_{index}': attributes[property_name]
-            for index, property_name in enumerate(property_names)
-        }
-        parameters.update(group_id=group_id, limit=limit)
-        if driver.provider == GraphProvider.NEO4J:
-            parameters['routing_'] = 'r'
-
-        records, _, _ = await driver.execute_query(query, **parameters)
-        return [get_entity_node_from_record(record, driver.provider) for record in records]
-
-    @classmethod
-    async def get_by_group_ids(
-        cls,
-        driver: GraphDriver,
-        group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-        with_embeddings: bool = False,
-    ):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.node_get_by_group_ids(
-                    cls, driver, group_ids, limit, uuid_cursor
-                )
-            except NotImplementedError:
-                pass
-
-        cursor_query: str = (
-            f'AND {range_operand("n.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
-        )
-        limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
-        with_embeddings_query: LiteralString = (
-            """,
-            n.name_embedding AS name_embedding
-            """
-            if with_embeddings
-            else ''
-        )
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (n:Entity)
-            WHERE n.group_id IN $group_ids
-            """
-            + cursor_query
-            + """
-            RETURN
-            """
-            + get_entity_node_return_query(driver.provider)
-            + with_embeddings_query
-            + """
-            ORDER BY n.uuid DESC
-            """
-            + limit_query,
-            group_ids=group_ids,
-            uuid=uuid_cursor,
-            limit=limit,
-            routing_='r',
-        )
-
-        nodes = [get_entity_node_from_record(record, driver.provider) for record in records]
-
-        return nodes
-
 
 class CommunityNode(Node):
     name_embedding: list[float] | None = Field(default=None, description='embedding of the name')
     summary: str = Field(description='region summary of member nodes', default_factory=str)
-
-    async def save(self, driver: GraphDriver):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.community_node_save(self, driver)
-            except NotImplementedError:
-                pass
-
-        if driver.provider == GraphProvider.NEPTUNE:
-            driver.save_to_aoss(  # pyright: ignore reportAttributeAccessIssue
-                'community_name',
-                [{'name': self.name, 'uuid': self.uuid, 'group_id': self.group_id}],
-            )
-        result = await driver.execute_query(
-            get_community_node_save_query(driver.provider),  # type: ignore
-            uuid=self.uuid,
-            name=self.name,
-            group_id=self.group_id,
-            summary=self.summary,
-            name_embedding=self.name_embedding,
-            created_at=self.created_at,
-        )
-
-        logger.debug(f'Saved Node to Graph: {self.uuid}')
-
-        return result
 
     async def generate_name_embedding(self, embedder: EmbedderClient):
         start = time()
@@ -851,146 +167,6 @@ class CommunityNode(Node):
         )
 
         return self.name_embedding
-
-    async def load_name_embedding(self, driver: GraphDriver):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.community_node_load_name_embedding(
-                    self, driver
-                )
-            except NotImplementedError:
-                pass
-
-        if driver.provider == GraphProvider.NEPTUNE:
-            query: LiteralString = """
-                MATCH (c:Community {uuid: $uuid})
-                RETURN [x IN split(c.name_embedding, ",") | toFloat(x)] as name_embedding
-            """
-        else:
-            query: LiteralString = """
-            MATCH (c:Community {uuid: $uuid})
-            RETURN c.name_embedding AS name_embedding
-            """
-
-        records, _, _ = await driver.execute_query(
-            query,
-            uuid=self.uuid,
-            routing_='r',
-        )
-
-        if len(records) == 0:
-            raise NodeNotFoundError(self.uuid)
-
-        self.name_embedding = records[0]['name_embedding']
-
-    @classmethod
-    async def get_by_uuid(cls, driver: GraphDriver, uuid: str):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.community_node_get_by_uuid(
-                    cls, driver, uuid
-                )
-            except NotImplementedError:
-                pass
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (c:Community {uuid: $uuid})
-            RETURN
-            """
-            + (
-                COMMUNITY_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else COMMUNITY_NODE_RETURN
-            ),
-            uuid=uuid,
-            routing_='r',
-        )
-
-        nodes = [get_community_node_from_record(record) for record in records]
-
-        if len(nodes) == 0:
-            raise NodeNotFoundError(uuid)
-
-        return nodes[0]
-
-    @classmethod
-    async def get_by_uuids(cls, driver: GraphDriver, uuids: list[str]):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.community_node_get_by_uuids(
-                    cls, driver, uuids
-                )
-            except NotImplementedError:
-                pass
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (c:Community)
-            WHERE c.uuid IN $uuids
-            RETURN
-            """
-            + (
-                COMMUNITY_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else COMMUNITY_NODE_RETURN
-            ),
-            uuids=uuids,
-            routing_='r',
-        )
-
-        communities = [get_community_node_from_record(record) for record in records]
-
-        return communities
-
-    @classmethod
-    async def get_by_group_ids(
-        cls,
-        driver: GraphDriver,
-        group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-    ):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.community_node_get_by_group_ids(
-                    cls, driver, group_ids, limit, uuid_cursor
-                )
-            except NotImplementedError:
-                pass
-
-        cursor_query: str = (
-            f'AND {range_operand("c.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
-        )
-        limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (c:Community)
-            WHERE c.group_id IN $group_ids
-            """
-            + cursor_query
-            + """
-            RETURN
-            """
-            + (
-                COMMUNITY_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else COMMUNITY_NODE_RETURN
-            )
-            + """
-            ORDER BY c.uuid DESC
-            """
-            + limit_query,
-            group_ids=group_ids,
-            uuid=uuid_cursor,
-            limit=limit,
-            routing_='r',
-        )
-
-        communities = [get_community_node_from_record(record) for record in records]
-
-        return communities
 
 
 class SagaNode(Node):
@@ -1008,186 +184,54 @@ class SagaNode(Node):
     _summary_episodes_skipped: int = PrivateAttr(default=0)
     _summary_selected_episode_bytes: int = PrivateAttr(default=0)
 
-    async def save(self, driver: GraphDriver):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.saga_node_save(self, driver)
-            except NotImplementedError:
-                pass
-
-        result = await driver.execute_query(
-            get_saga_node_save_query(driver.provider),
-            uuid=self.uuid,
-            name=self.name,
-            group_id=self.group_id,
-            created_at=self.created_at,
-            summary=self.summary,
-            first_episode_uuid=self.first_episode_uuid,
-            last_episode_uuid=self.last_episode_uuid,
-            last_summarized_at=self.last_summarized_at,
-            last_summarized_episode_valid_at=self.last_summarized_episode_valid_at,
-        )
-
-        logger.debug(f'Saved Node to Graph: {self.uuid}')
-
-        return result
-
-    async def delete(self, driver: GraphDriver):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.saga_node_delete(self, driver)
-            except NotImplementedError:
-                pass
-
-        await driver.execute_query(
-            """
-            MATCH (n:Saga {uuid: $uuid})
-            DETACH DELETE n
-            """,
-            uuid=self.uuid,
-        )
-
-        logger.debug(f'Deleted Node: {self.uuid}')
-
-    @classmethod
-    async def get_by_uuid(cls, driver: GraphDriver, uuid: str):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.saga_node_get_by_uuid(
-                    cls, driver, uuid
-                )
-            except NotImplementedError:
-                pass
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (s:Saga {uuid: $uuid})
-            RETURN
-            """
-            + (
-                SAGA_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else SAGA_NODE_RETURN
-            ),
-            uuid=uuid,
-            routing_='r',
-        )
-
-        nodes = [get_saga_node_from_record(record) for record in records]
-
-        if len(nodes) == 0:
-            raise NodeNotFoundError(uuid)
-
-        return nodes[0]
-
-    @classmethod
-    async def get_by_uuids(cls, driver: GraphDriver, uuids: list[str]):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.saga_node_get_by_uuids(
-                    cls, driver, uuids
-                )
-            except NotImplementedError:
-                pass
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (s:Saga)
-            WHERE s.uuid IN $uuids
-            RETURN
-            """
-            + (
-                SAGA_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else SAGA_NODE_RETURN
-            ),
-            uuids=uuids,
-            routing_='r',
-        )
-
-        sagas = [get_saga_node_from_record(record) for record in records]
-
-        return sagas
-
-    @classmethod
-    async def get_by_group_ids(
-        cls,
-        driver: GraphDriver,
-        group_ids: list[str],
-        limit: int | None = None,
-        uuid_cursor: str | None = None,
-    ):
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.saga_node_get_by_group_ids(
-                    cls, driver, group_ids, limit, uuid_cursor
-                )
-            except NotImplementedError:
-                pass
-
-        cursor_query: str = (
-            f'AND {range_operand("s.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
-        )
-        limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (s:Saga)
-            WHERE s.group_id IN $group_ids
-            """
-            + cursor_query
-            + """
-            RETURN
-            """
-            + (
-                SAGA_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else SAGA_NODE_RETURN
-            )
-            + """
-            ORDER BY s.uuid DESC
-            """
-            + limit_query,
-            group_ids=group_ids,
-            uuid=uuid_cursor,
-            limit=limit,
-            routing_='r',
-        )
-
-        sagas = [get_saga_node_from_record(record) for record in records]
-
-        return sagas
-
 
 # Node helpers
-# Entity-record tolerance (fork)
+def get_episodic_node_from_record(record: Any) -> EpisodicNode:
+    created_at = parse_db_date(record['created_at'])
+    valid_at = parse_db_date(record['valid_at'])
+    episode_metadata = record.get('episode_metadata')
+    if isinstance(episode_metadata, str):
+        episode_metadata = json.loads(episode_metadata)
+
+    if created_at is None:
+        raise ValueError(f'created_at cannot be None for episode {record.get("uuid", "unknown")}')
+    if valid_at is None:
+        raise ValueError(f'valid_at cannot be None for episode {record.get("uuid", "unknown")}')
+
+    return EpisodicNode(
+        content=record['content'],
+        created_at=created_at,
+        valid_at=valid_at,
+        uuid=record['uuid'],
+        group_id=record['group_id'],
+        source=EpisodeType.from_str(record['source']),
+        name=record['name'],
+        source_description=record['source_description'],
+        entity_edges=record['entity_edges'],
+        episode_metadata=episode_metadata,
+    )
+
+
+# Entity-record tolerance.
 #
-# Process-level group-id resolver extension point for entity records.
-# Registration is startup configuration (not per-record monkeypatching): a
-# host application may set a resolver once at startup to decide the group id
-# for entity records whose stored group_id is null. The resolver receives a
-# read-only mapping over an isolated snapshot of the record (attributes dict
-# and labels list separately copied again) plus the graph provider; it must
-# return a str (authoritative, including empty string) or None to fall back
-# to the provider default. Its authority is return-value-only: top-level
-# mutation attempts fail on the read-only mapping, and nested mutation (if
-# attempted) affects only the isolated snapshot. No namespace policy lives
-# here.
-EntityRecordGroupIdResolver = Callable[[Mapping[str, Any], GraphProvider], str | None]
+# Process-level group-id resolver for entity records whose stored group_id is
+# null. Registration is startup configuration, not per-record patching. The
+# resolver receives a read-only mapping over an isolated snapshot of the record
+# and returns a str (authoritative, including '') or None. With no resolver set,
+# or when it returns None, a null group_id behaves as in upstream 1.0.1. A
+# group_id that is present, including '', is never passed to the resolver.
+EntityRecordGroupIdResolver = Callable[[Mapping[str, Any]], str | None]
 
 _entity_record_group_id_resolver: EntityRecordGroupIdResolver | None = None
 
 _DIAGNOSTIC_BOUND = 512
 _logged_null_group_keys: set[str] = set()
 _logged_repaired_timestamp_keys: set[str] = set()
+_LEGACY_UTC_SUFFIX = 'Z[UTC]'
 
 
 def set_entity_record_group_id_resolver(resolver: EntityRecordGroupIdResolver | None) -> None:
-    """Register (or reset) the process-level entity-record group-id resolver.
-
-    Accepts a resolver callable or None to reset. This is startup
-    configuration; calling it per-record is not supported usage.
-    """
+    """Register (or reset with None) the process-level entity-record group-id resolver."""
     global _entity_record_group_id_resolver
     if resolver is not None and not callable(resolver):
         raise TypeError(f'group-id resolver must be callable or None, got {type(resolver)!r}')
@@ -1209,18 +253,14 @@ def _log_once(seen: set[str], key: str, message: str) -> None:
 
 
 def _resolver_snapshot(record: dict[str, Any]) -> Mapping[str, Any]:
-    # The resolver's authority is return-value-only: hand it a read-only
-    # mapping over its own shallow snapshot, with the nested mutable
-    # containers copied again so even nested mutation stays isolated.
+    # Return-value-only authority: the resolver gets a read-only mapping over its own
+    # snapshot, with nested containers copied so nested mutation stays isolated.
     snapshot = dict(record)
     if isinstance(snapshot.get('attributes'), dict):
         snapshot['attributes'] = dict(snapshot['attributes'])
     if snapshot.get('labels') is not None:
         snapshot['labels'] = list(snapshot['labels'])
     return MappingProxyType(snapshot)
-
-
-_LEGACY_UTC_SUFFIX = 'Z[UTC]'
 
 
 def _repair_created_at(record: dict[str, Any], log_key: str) -> Any:
@@ -1237,33 +277,9 @@ def _repair_created_at(record: dict[str, Any], log_key: str) -> Any:
     return created_at
 
 
-def get_episodic_node_from_record(record: Any) -> EpisodicNode:
-    created_at = parse_db_date(record['created_at'])
-    valid_at = parse_db_date(record['valid_at'])
-
-    if created_at is None:
-        raise ValueError(f'created_at cannot be None for episode {record.get("uuid", "unknown")}')
-    if valid_at is None:
-        raise ValueError(f'valid_at cannot be None for episode {record.get("uuid", "unknown")}')
-
-    return EpisodicNode(
-        content=record['content'],
-        created_at=created_at,
-        valid_at=valid_at,
-        uuid=record['uuid'],
-        group_id=record['group_id'],
-        source=EpisodeType.from_str(record['source']),
-        name=record['name'],
-        source_description=record['source_description'],
-        entity_edges=record['entity_edges'],
-    )
-
-
-def get_entity_node_from_record(record: Any, provider: GraphProvider) -> EntityNode:
-    # Defensive copy: never mutate the caller-owned record, its nested
-    # attributes, or its labels.
+def get_entity_node_from_record(record: Any) -> EntityNode:
+    # Defensive copy: never mutate the caller-owned record, its attributes, or labels.
     record = dict(record)
-
     attributes = dict(record['attributes'])
     attributes.pop('uuid', None)
     attributes.pop('name', None)
@@ -1279,24 +295,19 @@ def get_entity_node_from_record(record: Any, provider: GraphProvider) -> EntityN
     record['labels'] = labels
 
     log_key = _record_log_key(record)
-
     group_id = record.get('group_id')
-    if group_id is None:
-        if _entity_record_group_id_resolver is not None:
-            resolved = _entity_record_group_id_resolver(_resolver_snapshot(record), provider)
-            if resolved is not None and not isinstance(resolved, str):
-                raise TypeError(
-                    f'group-id resolver must return str or None, got {type(resolved)!r}'
-                )
+    if group_id is None and _entity_record_group_id_resolver is not None:
+        resolved = _entity_record_group_id_resolver(_resolver_snapshot(record))
+        if resolved is not None and not isinstance(resolved, str):
+            raise TypeError(f'group-id resolver must return str or None, got {type(resolved)!r}')
+        if resolved is not None:
             group_id = resolved
-        if group_id is None:
-            group_id = get_default_group_id(provider)
-        record['group_id'] = group_id
-        _log_once(
-            _logged_null_group_keys,
-            log_key,
-            f'entity record {log_key}: null group_id repaired to {group_id!r}',
-        )
+            record['group_id'] = group_id
+            _log_once(
+                _logged_null_group_keys,
+                log_key,
+                f'entity record {log_key}: null group_id repaired to {group_id!r}',
+            )
 
     created_at = _repair_created_at(record, log_key)
 

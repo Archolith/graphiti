@@ -1,7 +1,6 @@
 """Request sizing, ceiling enforcement, and context-length classification.
 
-Fork-native mechanism introduced by Phase E of the soft-fork migration (installer #17,
-``_patch_graphiti_openai_generic_client``). This module is generic and policy-free: it
+Fork-native mechanism with no upstream counterpart. This module is generic and policy-free: it
 owns the *mechanism* — a documented conservative request-size estimate, an optional
 pre-send ceiling, narrow provider context-length classification, and typed
 request-scoped hook seams — while the *policy* stays outside the library:

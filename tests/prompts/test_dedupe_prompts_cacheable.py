@@ -1,11 +1,10 @@
-"""Tests for cacheable static-first system/user split of dedupe prompts (Menhir #91).
+"""Tests for the cacheable static-first system/user split of the dedupe prompts.
 
 GPT-5.6+ models (including GPT-6 Luna) reuse cached prompt prefixes only at
 message boundaries, and OpenAI requires at least 1,024 tokens in the cached
 prefix. These tests verify that all static instructions and disambiguation
 examples live in the system message, only per-call dynamic data lives in the
-user message, positional references match the new order, and the system prefix
-clears the 1,024-token OpenAI cache floor.
+user message, and the system prefix clears the 1,024-token OpenAI cache floor.
 """
 
 from __future__ import annotations
@@ -42,22 +41,6 @@ NODES_CONTEXT_B = {
         {'id': 2, 'name': 'prod'},
     ],
     'existing_nodes': [],
-}
-
-NODE_CONTEXT_A = {
-    'previous_episodes': ['Earlier chat'],
-    'episode_content': 'User: I use Postgres.',
-    'extracted_node': {'name': 'Postgres'},
-    'entity_type_description': 'Database engine',
-    'existing_nodes': [{'candidate_id': 0, 'name': 'PostgreSQL', 'entity_types': ['Entity']}],
-}
-
-NODE_CONTEXT_B = {
-    'previous_episodes': [],
-    'episode_content': 'User: Met Alex Chen.',
-    'extracted_node': {'name': 'Alex Chen'},
-    'entity_type_description': 'Person',
-    'existing_nodes': [{'candidate_id': 0, 'name': 'Alex Rivera', 'entity_types': ['Person']}],
 }
 
 
@@ -121,29 +104,14 @@ def test_dedupe_nodes_system_message_is_identical_across_contexts():
     assert 'ENTITIES contains 3 entities with IDs 0 through 2.' in user_b.content
 
 
-def test_dedupe_node_single_static_instructions_live_in_system_message():
-    [sys_a, user_a] = dedupe_nodes.node(NODE_CONTEXT_A)
-    [sys_b, _] = dedupe_nodes.node(NODE_CONTEXT_B)
-
-    assert sys_a.content == sys_b.content
-    assert '<NEW ENTITY>' not in sys_a.content
-    assert '<EXISTING ENTITIES>' not in sys_a.content
-    assert '<NEW ENTITY>' in user_a.content
-    assert '<EXISTING ENTITIES>' in user_a.content
-    assert 'the suburbs' in sys_a.content
-
-
 def test_default_prompt_wrappers_preserve_cacheable_split():
     edge_chat = dedupe_edges.DefaultDedupeEdgesPrompts().resolve_edge(EDGE_CONTEXT_A)
     nodes_chat = dedupe_nodes.DefaultDedupeNodesPrompts().nodes(NODES_CONTEXT_A)
-    node_chat = dedupe_nodes.DefaultDedupeNodesPrompts().node(NODE_CONTEXT_A)
 
     assert edge_chat.system is not None and edge_chat.system.role == 'system'
     assert '<EXISTING FACTS>' not in edge_chat.system.content
     assert nodes_chat.system is not None and nodes_chat.system.role == 'system'
     assert '<EXISTING ENTITIES>' not in nodes_chat.system.content
-    assert node_chat.system is not None and node_chat.system.role == 'system'
-    assert '<EXISTING ENTITIES>' not in node_chat.system.content
 
 
 def test_dedupe_system_prompts_clear_openai_cache_threshold():
@@ -153,7 +121,8 @@ def test_dedupe_system_prompts_clear_openai_cache_threshold():
     for name, messages in (
         ('dedupe_edges.resolve_edge', dedupe_edges.resolve_edge(EDGE_CONTEXT_A)),
         ('dedupe_nodes.nodes', dedupe_nodes.nodes(NODES_CONTEXT_A)),
-        ('dedupe_nodes.node', dedupe_nodes.node(NODE_CONTEXT_A)),
     ):
         tokens = len(enc.encode(messages[0].content))
-        assert tokens >= 1024, f'{name} system prompt is {tokens} tokens (< 1024 OpenAI cache floor)'
+        assert tokens >= 1024, (
+            f'{name} system prompt is {tokens} tokens (< 1024 OpenAI cache floor)'
+        )

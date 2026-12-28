@@ -33,6 +33,10 @@ through ordinary function arguments for the duration of a single resolution
 call — there is no module-global state, no ``ContextVar``, and no cache, so
 there is no cross-request leakage or reset ordering to reason about.
 
+Scope: the hook runs only in ``add_episode`` (single, non-concurrent
+ingestion). ``add_episode_bulk``, ``add_triplet`` and concurrent ingestion
+refuse a configured hook with ``ValueError`` instead of ignoring it.
+
 Invocation timing: the hook runs exactly once per extracted node, before any
 semantic candidate search is issued for that node. Returning a
 ``PreResolutionResult`` with ``PreResolutionDecision.DEFER`` leaves
@@ -106,19 +110,19 @@ class NodePreResolutionContext:
 
     - ``extracted_node``: the newly extracted node about to be resolved.
     - ``clients``: the :class:`~graphiti_core.graphiti_types.GraphitiClients`
-      bundle (driver, LLM client, embedder, cross-encoder, tracer) for the
+      bundle (driver, LLM runtime, embedder, cross-encoder, tracer) for the
       in-flight call, giving the hook the same access Graphiti itself uses.
     - ``episode``: the episode being ingested, when node resolution is
-      episode-bound (``None`` for flows like ``add_triplet`` that resolve
-      nodes without an episode).
+      episode-bound (``None`` when a caller resolves nodes without an
+      episode; ``add_episode`` always passes one).
     - ``previous_episodes``: prior episodes supplied to resolution for
       context; may be empty.
     - ``entity_types``: the custom entity-type map supplied to resolution;
       ``None`` when no custom types were supplied.
     - ``edges``: request-local edge evidence available at the resolution
-      boundary (e.g. combined-extraction edges for this episode, or the
-      episode's extracted edges in the bulk flow). May be empty when the
-      caller legitimately has no edges yet at node-resolution time.
+      boundary (e.g. combined-extraction edges for this episode). May be
+      empty when the caller legitimately has no edges yet at node-resolution
+      time.
     """
 
     extracted_node: EntityNode

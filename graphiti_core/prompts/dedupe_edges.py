@@ -15,11 +15,11 @@ limitations under the License.
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, Protocol, TypedDict
+from typing import Any
 
 from pydantic import BaseModel, Field
 
-from .models import ChatPrompt, Message, PromptFunction, PromptVersion
+from .models import ChatPrompt, Message
 from .prompt_helpers import to_prompt_json
 
 
@@ -52,18 +52,7 @@ class EdgeDuplicateBatchItem(BaseModel):
 class EdgeDuplicateBatch(BaseModel):
     edge_resolutions: list[EdgeDuplicateBatchItem] = Field(
         ...,
-        description='Exactly one resolution per request_id in EDGE REQUESTS.',
     )
-
-
-class Prompt(Protocol):
-    resolve_edge: PromptVersion
-    resolve_edges_batch: PromptVersion
-
-
-class Versions(TypedDict):
-    resolve_edge: PromptFunction
-    resolve_edges_batch: PromptFunction
 
 
 # GPT-5.6+ models (including GPT-6 Luna) reuse cached prompt prefixes only at message boundaries,
@@ -163,9 +152,9 @@ def resolve_edge(context: dict[str, Any]) -> list[Message]:
     ]
 
 
-# Static-first cacheable system prompt for batched edge deduplication (Menhir #91 Path B).
-# Its dedupe and contradiction rules and its examples are resolve_edge's, so a batched decision
-# follows the same policy as a per-edge one; test_batch_prompt_rules_match_resolve_edge checks it.
+# Static-first cacheable system prompt for batched edge deduplication. Its dedupe and
+# contradiction rules and its examples are 1.0.1's resolve_edge ones, so a batched decision
+# follows the same policy as a per-edge one; test_dedupe_edges_batch_prompt.py checks the parity.
 # Clears OpenAI's 1,024-token message-boundary prefix cache floor while resolving N independent
 # edge requests in a single LLM round-trip.
 _RESOLVE_EDGES_BATCH_SYSTEM_PROMPT = """You are a fact deduplication assistant. NEVER mark facts as contradicted unless the new fact explicitly makes the old fact false.
@@ -204,6 +193,7 @@ For each request:
    - Do NOT mark a role/ownership/responsibility/assignment fact as contradicted merely because `new_edge` describes work performed, updates shipped, documents created, progress made, blockers, next steps, or collaboration involving the same person and project.
    - Do NOT mark additive facts as contradictions when both can remain true simultaneously (for example, speaking multiple languages or working on multiple projects).
    - A fact from `existing_edges` can be both a duplicate AND contradicted only when the same assertion is restated with an explicit incompatible change.
+   - Return all contradicted `idx` values in `contradicted_facts`.
    - If no contradictions exist, return `contradicted_facts: []`.
 
 <EXAMPLE>
@@ -296,25 +286,15 @@ Your response MUST include EXACTLY {count} resolutions in edge_resolutions with 
     ]
 
 
-versions: Versions = {
-    'resolve_edge': resolve_edge,
-    'resolve_edges_batch': resolve_edges_batch,
-}
-
-
 class DedupeEdgesPrompts(ABC):
     @abstractmethod
     def resolve_edge(self, context: dict[str, Any]) -> ChatPrompt: ...
 
     def resolve_edges_batch(self, context: dict[str, Any]) -> ChatPrompt:
-        # Not abstract: batching is never used with a custom prompt library, so older
-        # subclasses need not implement it.
+        """Batched edge dedupe. The default library inherits this instead of redefining it."""
         return ChatPrompt.from_messages(resolve_edges_batch(context))
 
 
 class DefaultDedupeEdgesPrompts(DedupeEdgesPrompts):
     def resolve_edge(self, context: dict[str, Any]) -> ChatPrompt:
         return ChatPrompt.from_messages(resolve_edge(context))
-
-    def resolve_edges_batch(self, context: dict[str, Any]) -> ChatPrompt:
-        return ChatPrompt.from_messages(resolve_edges_batch(context))

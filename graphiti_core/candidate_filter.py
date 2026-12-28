@@ -29,6 +29,10 @@ through ordinary function arguments for the duration of a single resolution
 call — there is no module-global state, no ``ContextVar``, and no cache, so
 there is no cross-request leakage or reset ordering to reason about.
 
+Scope: the hook runs only in ``add_episode`` (single, non-concurrent
+ingestion). ``add_episode_bulk``, ``add_triplet`` and concurrent ingestion
+refuse a configured hook with ``ValueError`` instead of ignoring it.
+
 Invocation timing: the hook runs after semantic search results and
 ``existing_nodes_override`` have been merged and deduplicated, exactly once per
 unique candidate per extracted node, before deterministic exact/fuzzy

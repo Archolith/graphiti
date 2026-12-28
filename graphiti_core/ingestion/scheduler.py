@@ -30,13 +30,13 @@ from graphiti_core.ingestion.phases import (
     AdmittedUnit,
     CommitResult,
     UnitLease,
-    _fail_unit,
     admit_bulk,
     admit_episode,
     analyze_bulk,
     analyze_episode,
     commit_unit,
     enrich_unit,
+    fail_unit,
 )
 from graphiti_core.ingestion.state_store import IngestionStateStore
 from graphiti_core.nodes import EntityNode, EpisodeType, SagaNode
@@ -166,7 +166,7 @@ class ConcurrentIngestor:
         except BaseException as error:
             if commit_result is None:
                 # The call has no effect on a unit that has a stored final change set.
-                await _fail_unit(store, unit.group_id, unit.seq, error)
+                await fail_unit(store, unit.group_id, unit.seq, error)
             raise
         finally:
             heartbeat.cancel()
@@ -191,12 +191,12 @@ class ConcurrentIngestor:
         custom_extraction_instructions: str | None,
         saga: str | SagaNode | None,
         saga_previous_episode_uuid: str | None,
-        identity_properties: dict[str, list[str]] | None = None,
+        identity_properties: dict[str, list[str]] | None,
     ) -> 'AddEpisodeResults':
-        from graphiti_core.graphiti import AddEpisodeResults
+        from graphiti_core.graphiti import AddEpisodeResults, reject_fork_hooks
 
-        # Archolith fork: direct callers get the same fork-seam guard as Graphiti.add_episode.
-        self.graphiti._reject_fork_seams_for_concurrent_ingestion()
+        # Concurrent units do not run the node hooks; refuse before the first read or write.
+        reject_fork_hooks(self.graphiti, 'ConcurrentIngestor.add_episode')
         graphiti, store, config = self.graphiti, self.store, self.config
         state = self._group(group_id)
 
@@ -223,7 +223,6 @@ class ConcurrentIngestor:
                         return await analyze_episode(
                             graphiti,
                             store,
-                            config,
                             unit,
                             entity_types=entity_types,
                             excluded_entity_types=excluded_entity_types,
@@ -280,12 +279,11 @@ class ConcurrentIngestor:
         custom_extraction_instructions: str | None,
         saga: str | SagaNode | None,
         use_combined_extraction: bool,
-        identity_properties: dict[str, list[str]] | None = None,
+        identity_properties: dict[str, list[str]] | None,
     ) -> 'AddBulkEpisodeResults':
-        from graphiti_core.graphiti import AddBulkEpisodeResults
+        from graphiti_core.graphiti import AddBulkEpisodeResults, reject_fork_hooks
 
-        # Archolith fork: direct callers get the same fork-seam guard as Graphiti.add_episode_bulk.
-        self.graphiti._reject_fork_seams_for_concurrent_ingestion()
+        reject_fork_hooks(self.graphiti, 'ConcurrentIngestor.add_episode_bulk')
         graphiti, store, config = self.graphiti, self.store, self.config
         state = self._group(group_id)
 
@@ -307,7 +305,6 @@ class ConcurrentIngestor:
                         return await analyze_bulk(
                             graphiti,
                             store,
-                            config,
                             unit,
                             entity_types=entity_types,
                             excluded_entity_types=excluded_entity_types,

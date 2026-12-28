@@ -15,8 +15,9 @@ limitations under the License.
 """
 
 import logging
-from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from time import time
+from types import new_class
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel
@@ -30,14 +31,13 @@ from graphiti_core.candidate_filter import (
 from graphiti_core.edges import EntityEdge
 from graphiti_core.errors import GraphitiRequestTooLargeError
 from graphiti_core.graphiti_types import GraphitiClients, generate_prompt_response
-from graphiti_core.helpers import semaphore_gather
+from graphiti_core.helpers import decode_nested_attribute_values, semaphore_gather
 from graphiti_core.identity_gate import (
     IdentityGateContext,
     IdentityGateDecision,
     IdentityGateHook,
     evaluate_identity_decision,
 )
-from graphiti_core.llm_client import LLMClient
 from graphiti_core.llm_client.config import ModelSize
 from graphiti_core.node_pre_resolution import (
     NodePreResolutionContext,
@@ -51,14 +51,13 @@ from graphiti_core.nodes import (
     EpisodicNode,
     create_entity_node_embeddings,
 )
-from graphiti_core.prompts import prompt_library
 from graphiti_core.prompts.dedupe_nodes import NodeDuplicate, NodeResolutions
 from graphiti_core.prompts.extract_nodes import (
     ExtractedEntities,
     ExtractedEntity,
     SummarizedEntities,
 )
-from graphiti_core.prompts.prompt_helpers import without_merge_lineage
+from graphiti_core.prompts.prompt_helpers import attributes_for_prompt
 from graphiti_core.search.search_filters import SearchFilters
 from graphiti_core.search.search_utils import node_similarity_search
 from graphiti_core.utils.datetime_utils import utc_now
@@ -66,13 +65,19 @@ from graphiti_core.utils.maintenance.attribute_utils import apply_capped_attribu
 from graphiti_core.utils.maintenance.dedup_helpers import (
     DedupCandidateIndexes,
     DedupResolutionState,
-    _build_candidate_indexes,
-    _identity_key_for_node,
-    _identity_type_for_node,
-    _normalize_string_exact,
-    _promote_resolved_node,
     _resolve_with_identity_properties,
     _resolve_with_similarity,
+    build_candidate_indexes,
+    identity_key_for_node,
+    identity_type_for_node,
+    normalize_string_exact,
+    promote_resolved_node,
+)
+from graphiti_core.utils.maintenance.entity_type_hierarchy import (
+    entity_type_depth,
+    most_specific_entity_type_name,
+    parent_entity_type,
+    top_level_entity_types,
 )
 from graphiti_core.utils.text_utils import (
     MAX_SUMMARY_CHARS,
@@ -89,11 +94,24 @@ logger = logging.getLogger(__name__)
 MAX_NODES = 30
 NODE_DEDUP_COSINE_MIN_SCORE = 0.6
 
-NodeSummaryFilter = Callable[[EntityNode], Awaitable[bool]]
-
-# Which stored node attributes reach prompts. 'all' keeps every stored property (upstream).
-# 'declared' keeps only the attributes that the node's entity type model declares.
+# Which stored node attributes a prompt shows. 'all' shows every stored property (upstream).
+# 'declared' shows only those that the node's entity type model declares. It never changes
+# what is stored.
 PromptAttributes = Literal['all', 'declared']
+
+
+def _policy_kwargs(prompt_attributes: PromptAttributes) -> dict[str, Any]:
+    """`prompt_attributes` as a keyword only when it is not the default, so a call with the
+    default is the call of upstream."""
+    return {} if prompt_attributes == 'all' else {'prompt_attributes': prompt_attributes}
+
+
+def declared_attribute_names(
+    node: EntityNode, entity_types: dict[str, type[BaseModel]] | None
+) -> set[str] | None:
+    """Return the attribute names the entity type of `node` declares (None: no type)."""
+    entity_type = _entity_type_for_node(node, entity_types)
+    return None if entity_type is None else set(entity_type.model_fields)
 
 
 def prompt_attributes_for_node(
@@ -101,20 +119,18 @@ def prompt_attributes_for_node(
     entity_types: dict[str, type[BaseModel]] | None,
     policy: PromptAttributes = 'all',
 ) -> dict[str, Any]:
-    """Return the attributes of `node` that a prompt may show under `policy`."""
-    attributes = node.attributes
-    if policy == 'all':
-        return attributes
-    entity_type = _entity_type_for_node(node, entity_types)
-    if entity_type is None:
-        return {}
-    declared = entity_type.model_fields
-    return {key: value for key, value in (attributes or {}).items() if key in declared}
+    """Return the attributes of `node` for a prompt under `policy`.
 
-
-def _kwargs_if(condition: bool, **kwargs: Any) -> dict[str, Any]:
-    """Keyword arguments to forward only when `condition` holds (typed for pyright)."""
-    return kwargs if condition else {}
+    The filter runs first, then `attributes_for_prompt`, so lineage stripping and key order
+    stay. An untyped node shows no attribute under 'declared'.
+    """
+    attributes = node.attributes or {}
+    if policy == 'declared':
+        declared = declared_attribute_names(node, entity_types)
+        attributes = (
+            {} if declared is None else {k: v for k, v in attributes.items() if k in declared}
+        )
+    return attributes_for_prompt(attributes)
 
 
 async def extract_nodes(
@@ -145,7 +161,6 @@ async def extract_nodes(
     primary_episode = episodes[0]
 
     start = time()
-    llm_client = clients.llm_client
 
     # Build entity types context
     entity_types_context = _filter_entity_types_context(
@@ -185,7 +200,6 @@ async def extract_nodes(
 
     # Extract entities
     extracted_entities = await _extract_nodes_single(
-        llm_client,
         primary_episode,
         context,
         clients=clients,
@@ -228,14 +242,15 @@ def _build_entity_types_context(
         }
     ]
 
-    if entity_types is not None:
+    prompt_entity_types = top_level_entity_types(entity_types)
+    if prompt_entity_types is not None:
         entity_types_context += [
             {
                 'entity_type_id': i + 1,
                 'entity_type_name': type_name,
                 'entity_type_description': type_model.__doc__,
             }
-            for i, (type_name, type_model) in enumerate(entity_types.items())
+            for i, (type_name, type_model) in enumerate(prompt_entity_types.items())
         ]
 
     return entity_types_context
@@ -268,14 +283,21 @@ def _filter_entity_types_context(
 def _get_entity_type_description(
     labels: list[str], entity_types: dict[str, type[BaseModel]] | None
 ) -> str:
-    type_name = next(
-        (label for label in labels if entity_types is not None and label in entity_types),
-        None,
-    )
+    type_name = most_specific_entity_type_name(labels, entity_types)
     type_model = (
         entity_types.get(type_name) if entity_types is not None and type_name is not None else None
     )
     return (type_model.__doc__ if type_model is not None else None) or 'Default Entity Type'
+
+
+def _entity_type_labels_for_node(
+    node: EntityNode,
+    entity_types: dict[str, type[BaseModel]] | None,
+) -> list[str]:
+    type_name = most_specific_entity_type_name(node.labels, entity_types)
+    if type_name is not None and entity_type_depth(type_name, entity_types) > 0:
+        return [type_name]
+    return node.labels
 
 
 def _truncate_type_description(docstring: str) -> str:
@@ -331,48 +353,39 @@ def _find_sentence_end(text: str) -> int:
 
 
 async def _extract_nodes_single(
-    llm_client: LLMClient,
     episode: EpisodicNode,
     context: dict,
     *,
-    clients: GraphitiClients | None = None,
+    clients: GraphitiClients,
 ) -> list[ExtractedEntity]:
     """Extract entities using a single LLM call."""
-    llm_response = await _call_extraction_llm(llm_client, episode, context, clients=clients)
+    llm_response = await _call_extraction_llm(episode, context, clients=clients)
     response_object = ExtractedEntities(**llm_response)
     return response_object.extracted_entities
 
 
 async def _call_extraction_llm(
-    llm_client: LLMClient,
     episode: EpisodicNode,
     context: dict,
     *,
-    clients: GraphitiClients | None = None,
+    clients: GraphitiClients,
 ) -> dict:
     """Call the appropriate extraction prompt based on episode type."""
     if episode.source == EpisodeType.message:
-        legacy_prompt = prompt_library.extract_nodes.extract_message
         prompt_name = 'extract_nodes.extract_message'
     elif episode.source == EpisodeType.text:
-        legacy_prompt = prompt_library.extract_nodes.extract_text
         prompt_name = 'extract_nodes.extract_text'
     elif episode.source == EpisodeType.json:
-        legacy_prompt = prompt_library.extract_nodes.extract_json
         prompt_name = 'extract_nodes.extract_json'
     else:
         # Fallback to text extraction
-        legacy_prompt = prompt_library.extract_nodes.extract_text
         prompt_name = 'extract_nodes.extract_text'
 
     return await generate_prompt_response(
-        llm_client,
+        clients,
         prompt_name,
-        legacy_prompt,
         context,
-        clients=clients,
         response_model=ExtractedEntities,
-        group_id=episode.group_id,
     )
 
 
@@ -449,7 +462,7 @@ def _collapse_exact_duplicate_extracted_nodes(
     ordered_names: list[str] = []
 
     for node in extracted_nodes:
-        normalized_name = _normalize_string_exact(node.name)
+        normalized_name = normalize_string_exact(node.name)
         existing = canonical_by_name.get(normalized_name)
         if existing is None:
             canonical_by_name[normalized_name] = node
@@ -500,27 +513,29 @@ def _merge_candidate_nodes(
     return ordered_candidates
 
 
-async def _collect_candidate_nodes(
+async def collect_candidate_nodes(
     clients: GraphitiClients,
     extracted_nodes: list[EntityNode],
     existing_nodes_override: list[EntityNode] | None = None,
     identity_properties: dict[str, list[str]] | None = None,
     reuse_name_embeddings: bool = False,
+    entity_types: dict[str, type[BaseModel]] | None = None,
     trace: 'ResolutionTrace | None' = None,
 ) -> list[list[EntityNode]]:
     """Search per extracted name and return ordered candidates for each extracted node.
 
     With `reuse_name_embeddings`, a node that has a `name_embedding` uses it for the
-    semantic search, and the embedder is called only for the other nodes.
+    semantic search, and the embedder is called only for the other nodes. `trace` records
+    the exact-name lookup.
     """
     identity_results = await _collect_identity_property_candidate_nodes(
         clients,
         extracted_nodes,
         identity_properties,
+        entity_types,
     )
-    # Pass `trace` only when it is set, so the call of today stays the same.
     exact_name_results = await _collect_exact_name_candidate_nodes(
-        clients, extracted_nodes, **_kwargs_if(trace is not None, trace=trace)
+        clients, extracted_nodes, **({} if trace is None else {'trace': trace})
     )
     search_results = await _semantic_candidate_search(
         clients, extracted_nodes, reuse_name_embeddings=reuse_name_embeddings
@@ -546,6 +561,7 @@ async def _collect_identity_property_candidate_nodes(
     clients: GraphitiClients,
     extracted_nodes: list[EntityNode],
     identity_properties: dict[str, list[str]] | None,
+    entity_types: dict[str, type[BaseModel]] | None = None,
 ) -> list[list[EntityNode]]:
     if not extracted_nodes:
         return []
@@ -553,14 +569,14 @@ async def _collect_identity_property_candidate_nodes(
         return [[] for _ in extracted_nodes]
 
     async def _lookup_node(node: EntityNode) -> list[EntityNode]:
-        identity_type = _identity_type_for_node(node, identity_properties)
-        identity_key = _identity_key_for_node(node, identity_properties)
+        identity_type = identity_type_for_node(node, identity_properties, entity_types)
+        identity_key = identity_key_for_node(node, identity_properties, entity_types)
         if identity_type is None or identity_key is None:
             return []
 
         _, identity_values = identity_key
         try:
-            return await EntityNode.get_by_attribute_values(
+            return await clients.driver.entity_node_ops.get_by_attribute_values(
                 clients.driver,
                 node.group_id,
                 dict(identity_values),
@@ -599,12 +615,15 @@ async def _collect_exact_name_candidate_nodes(
         return []
 
     names = [node.name for node in extracted_nodes if node.name]
+    # '' is a real group id; only a missing (None) one is skipped.
     group_ids = [node.group_id for node in extracted_nodes if node.group_id is not None]
     if not names or not group_ids:
         return [[] for _ in extracted_nodes]
 
     try:
-        candidate_nodes = await EntityNode.get_by_names(clients.driver, names, group_ids)
+        candidate_nodes = await clients.driver.entity_node_ops.get_by_names(
+            clients.driver, names, group_ids
+        )
     except Exception:
         logger.warning(
             'Exact-name node candidate lookup failed; falling back to semantic search',
@@ -616,12 +635,13 @@ async def _collect_exact_name_candidate_nodes(
         )
         return [[] for _ in extracted_nodes]
 
+    # Empty results too; a failed lookup returned above and is not recorded.
     if trace is not None:
         trace.record_name_lookup(names, group_ids, candidate_nodes)
 
     candidates_by_group_and_name: dict[tuple[str, str], list[EntityNode]] = {}
     for candidate in candidate_nodes:
-        name_key = _normalize_string_exact(candidate.name)
+        name_key = normalize_string_exact(candidate.name)
         if not name_key:
             continue
         candidates_by_group_and_name.setdefault((candidate.group_id, name_key), []).append(
@@ -630,37 +650,10 @@ async def _collect_exact_name_candidate_nodes(
 
     return [
         list(
-            candidates_by_group_and_name.get(
-                (node.group_id, _normalize_string_exact(node.name)), []
-            )
+            candidates_by_group_and_name.get((node.group_id, normalize_string_exact(node.name)), [])
         )
         for node in extracted_nodes
     ]
-
-
-async def _apply_candidate_filter(
-    candidate_filter_hook: CandidateFilterHook,
-    extracted_node: EntityNode,
-    candidates: list[EntityNode],
-) -> list[EntityNode]:
-    """Apply the caller's candidate-filter hook to one merged candidate list.
-
-    Runs exactly once per unique candidate (the input list is already
-    deduplicated by :func:`_merge_candidate_nodes`), preserves candidate
-    order, and removes candidates for which the hook returns ``EXCLUDE``.
-    The hook context is frozen but the node objects are borrowed (shared with
-    the in-flight call; read-only by contract).
-    """
-    filtered: list[EntityNode] = []
-    for candidate in candidates:
-        decision = evaluate_candidate_filter_decision(
-            await candidate_filter_hook.filter_candidate(
-                CandidateFilterContext(extracted_node=extracted_node, candidate_node=candidate)
-            )
-        )
-        if decision is CandidateFilterDecision.INCLUDE:
-            filtered.append(candidate)
-    return filtered
 
 
 async def _semantic_candidate_search(
@@ -707,15 +700,7 @@ async def _semantic_candidate_search(
 
 
 async def _embed_queries(clients: GraphitiClients, queries: list[str]) -> list[list[float]]:
-    try:
-        query_vectors = await clients.embedder.create_batch(queries)
-    except NotImplementedError:
-        query_vectors = list(
-            await semaphore_gather(
-                *[clients.embedder.create(input_data=[query]) for query in queries],
-                max_coroutines=getattr(clients, 'max_coroutines', None),
-            )
-        )
+    query_vectors = await clients.embedder.create_batch(queries)
 
     if len(query_vectors) != len(queries):
         raise ValueError(
@@ -751,33 +736,59 @@ def _commit_resolution(
     state.duplicate_pairs.extend(duplicate_pairs)
 
 
-async def _resolve_with_llm(
-    llm_client: LLMClient,
+async def _apply_candidate_filter(
+    candidate_filter_hook: CandidateFilterHook,
+    extracted_node: EntityNode,
+    candidates: list[EntityNode],
+) -> list[EntityNode]:
+    """Apply the candidate-filter hook once per candidate; keep order, drop EXCLUDE.
+
+    The input is already deduplicated by `_merge_candidate_nodes`. The hook context borrows
+    the node objects (read-only by contract).
+    """
+    filtered: list[EntityNode] = []
+    for candidate in candidates:
+        decision = evaluate_candidate_filter_decision(
+            await candidate_filter_hook.filter_candidate(
+                CandidateFilterContext(extracted_node=extracted_node, candidate_node=candidate)
+            )
+        )
+        if decision is CandidateFilterDecision.INCLUDE:
+            filtered.append(candidate)
+    return filtered
+
+
+@dataclass
+class _FilterScope:
+    """Per-call filter state for the dedupe step; never stored on nodes or in module state.
+
+    The dedupe prompt lists the merged candidates of all unresolved nodes, so the model can
+    pick a candidate that the filter never allowed for the node it answers for. `pool` has the
+    candidate uuids each extracted index may resolve to, `excluded` those the filter refused.
+    Both are shared by the halves of a bisection, so a verdict is made once per pair.
+    """
+
+    hook: CandidateFilterHook
+    pool: dict[int, set[str]]
+    excluded: dict[int, set[str]]
+
+
+async def _request_dedupe_resolutions(
     extracted_nodes: list[EntityNode],
     indexes: DedupCandidateIndexes,
     state: DedupResolutionState,
     episode: EpisodicNode | None,
     previous_episodes: list[EpisodicNode] | None,
     entity_types: dict[str, type[BaseModel]] | None,
-    identity_gate_hook: IdentityGateHook | None = None,
-    identity_gate_edges: list[EntityEdge] | None = None,
     *,
-    clients: GraphitiClients | None = None,
+    clients: GraphitiClients,
     prompt_attributes: PromptAttributes = 'all',
-) -> None:
-    """Escalate unresolved nodes to the dedupe prompt so the LLM can select or reject duplicates.
+) -> list[NodeDuplicate]:
+    """Send the dedupe prompt for the current unresolved indices and return the raw answers.
 
-    The guardrails below defensively ignore malformed or duplicate LLM responses so the
-    ingestion workflow remains deterministic even when the model misbehaves.
-
-    When ``identity_gate_hook`` is provided, it is invoked exactly once for each valid
-    LLM-proposed merge, after normalized resolutions are available and before the
-    candidate is promoted or any resolved-state mutation happens. See
-    :mod:`graphiti_core.identity_gate`.
+    This is the only model request of the dedupe step. It changes no state, so a caller may
+    retry it after `GraphitiRequestTooLargeError` without running a hook twice.
     """
-    if not state.unresolved_indices:
-        return
-
     entity_types_dict: dict[str, type[BaseModel]] = entity_types if entity_types is not None else {}
 
     llm_extracted_nodes = [extracted_nodes[i] for i in state.unresolved_indices]
@@ -786,7 +797,7 @@ async def _resolve_with_llm(
         {
             'id': i,
             'name': node.name,
-            'entity_type': node.labels,
+            'entity_type': sorted(node.labels),
             'entity_type_description': _get_entity_type_description(node.labels, entity_types_dict),
         }
         for i, node in enumerate(llm_extracted_nodes)
@@ -799,35 +810,17 @@ async def _resolve_with_llm(
         len(llm_extracted_nodes) - 1,
         sent_ids if len(sent_ids) < 20 else f'{sent_ids[:10]}...{sent_ids[-10:]}',
     )
-    if llm_extracted_nodes:
-        sample_size = min(3, len(extracted_nodes_context))
-        logger.debug(
-            'First %d entity IDs: %s',
-            sample_size,
-            [ctx['id'] for ctx in extracted_nodes_context[:sample_size]],
-        )
-        if len(extracted_nodes_context) > 3:
-            logger.debug(
-                'Last %d entity IDs: %s',
-                sample_size,
-                [ctx['id'] for ctx in extracted_nodes_context[-sample_size:]],
-            )
 
     existing_nodes_context = [
         {
             **prompt_attributes_for_node(candidate, entity_types, prompt_attributes),
             'candidate_id': i,
             'name': candidate.name,
-            'entity_types': candidate.labels,
+            'entity_types': sorted(candidate.labels),
             'summary': candidate.summary[:120] if candidate.summary else '',
         }
         for i, candidate in enumerate(indexes.existing_nodes)
     ]
-
-    # Build candidate_id -> node mapping for resolving duplicates by ID
-    candidates_by_id: dict[int, EntityNode] = {
-        i: node for i, node in enumerate(indexes.existing_nodes)
-    }
 
     context = {
         'extracted_nodes': extracted_nodes_context,
@@ -846,19 +839,39 @@ async def _resolve_with_llm(
         ),
     }
 
-    dedupe_nodes_max_tokens = min(llm_client.max_tokens or 16384, 16384)
+    dedupe_nodes_max_tokens = min(clients.llm_client.max_tokens or 16384, 16384)
     llm_response = await generate_prompt_response(
-        llm_client,
+        clients,
         'dedupe_nodes.nodes',
-        prompt_library.dedupe_nodes.nodes,
         context,
-        clients=clients,
         response_model=NodeResolutions,
         max_tokens=dedupe_nodes_max_tokens,
     )
 
-    node_resolutions: list[NodeDuplicate] = NodeResolutions(**llm_response).entity_resolutions
+    return NodeResolutions(**llm_response).entity_resolutions
 
+
+async def _apply_dedupe_resolutions(
+    node_resolutions: list[NodeDuplicate],
+    extracted_nodes: list[EntityNode],
+    indexes: DedupCandidateIndexes,
+    state: DedupResolutionState,
+    episode: EpisodicNode | None,
+    previous_episodes: list[EpisodicNode] | None,
+    entity_types: dict[str, type[BaseModel]] | None,
+    identity_gate_hook: IdentityGateHook | None = None,
+    identity_gate_edges: list[EntityEdge] | None = None,
+    filter_scope: _FilterScope | None = None,
+) -> None:
+    """Commit the model's answers into `state`, with the hooks in between.
+
+    The guardrails below defensively ignore malformed or duplicate LLM responses so the
+    ingestion workflow remains deterministic even when the model misbehaves.
+    """
+    # candidate_id -> node mapping for resolving duplicates by ID
+    candidates_by_id: dict[int, EntityNode] = {
+        i: node for i, node in enumerate(indexes.existing_nodes)
+    }
     valid_relative_range = range(len(state.unresolved_indices))
     processed_relative_ids: set[int] = set()
 
@@ -910,7 +923,10 @@ async def _resolve_with_llm(
             resolved_node = extracted_node
         elif duplicate_candidate_id in candidates_by_id:
             candidate_node = candidates_by_id[duplicate_candidate_id]
-            if identity_gate_hook is not None:
+            allowed = await _candidate_allowed_for_node(
+                filter_scope, original_index, extracted_node, candidate_node
+            )
+            if allowed and identity_gate_hook is not None:
                 decision = evaluate_identity_decision(
                     await identity_gate_hook.evaluate_identity_gate(
                         IdentityGateContext(
@@ -921,16 +937,16 @@ async def _resolve_with_llm(
                             previous_episodes=(
                                 previous_episodes if previous_episodes is not None else []
                             ),
-                            edges=(identity_gate_edges if identity_gate_edges is not None else []),
+                            edges=identity_gate_edges if identity_gate_edges is not None else [],
                         )
                     )
                 )
-                if decision is not IdentityGateDecision.ALLOW:
-                    resolved_node = extracted_node
-                else:
-                    resolved_node = _promote_resolved_node(extracted_node, candidate_node)
+                allowed = decision is IdentityGateDecision.ALLOW
+            if allowed:
+                # Promotion mutates the candidate, so it runs only after the gate said ALLOW.
+                resolved_node = promote_resolved_node(extracted_node, candidate_node, entity_types)
             else:
-                resolved_node = _promote_resolved_node(extracted_node, candidate_node)
+                resolved_node = extracted_node
         else:
             logger.warning(
                 'Invalid duplicate_candidate_id %d for extracted node %s; treating as no duplicate.',
@@ -945,8 +961,90 @@ async def _resolve_with_llm(
             state.duplicate_pairs.append((extracted_node, resolved_node))
 
 
+async def _candidate_allowed_for_node(
+    filter_scope: _FilterScope | None,
+    index: int,
+    extracted_node: EntityNode,
+    candidate: EntityNode,
+) -> bool:
+    """Whether the model's pick may resolve `extracted_node` under the candidate filter.
+
+    Without a filter this is always True. A pick outside the node's own filtered pool was
+    listed only for another node: a pair the filter refused stays refused without a new
+    call, and a pair it never saw is judged once and remembered.
+    """
+    if filter_scope is None or candidate.uuid in filter_scope.pool.get(index, set()):
+        return True
+    if candidate.uuid in filter_scope.excluded.get(index, set()):
+        logger.info(
+            'Dedupe picked candidate %s that the filter excluded for node %s; no duplicate.',
+            candidate.uuid,
+            extracted_node.uuid,
+        )
+        return False
+    decision = evaluate_candidate_filter_decision(
+        await filter_scope.hook.filter_candidate(
+            CandidateFilterContext(extracted_node=extracted_node, candidate_node=candidate)
+        )
+    )
+    if decision is CandidateFilterDecision.INCLUDE:
+        filter_scope.pool.setdefault(index, set()).add(candidate.uuid)
+        return True
+    filter_scope.excluded.setdefault(index, set()).add(candidate.uuid)
+    logger.info(
+        'Dedupe picked candidate %s that the filter excluded for node %s; no duplicate.',
+        candidate.uuid,
+        extracted_node.uuid,
+    )
+    return False
+
+
+async def _resolve_with_llm(
+    extracted_nodes: list[EntityNode],
+    indexes: DedupCandidateIndexes,
+    state: DedupResolutionState,
+    episode: EpisodicNode | None,
+    previous_episodes: list[EpisodicNode] | None,
+    entity_types: dict[str, type[BaseModel]] | None,
+    identity_gate_hook: IdentityGateHook | None = None,
+    identity_gate_edges: list[EntityEdge] | None = None,
+    *,
+    clients: GraphitiClients,
+    filter_scope: _FilterScope | None = None,
+    prompt_attributes: PromptAttributes = 'all',
+) -> None:
+    """Escalate unresolved nodes to the dedupe prompt so the LLM can select or reject duplicates.
+
+    One request, no bisection (see `_resolve_unresolved_indices`). With `identity_gate_hook`,
+    each valid proposed merge is gated before the candidate is promoted.
+    """
+    if not state.unresolved_indices:
+        return
+    node_resolutions = await _request_dedupe_resolutions(
+        extracted_nodes,
+        indexes,
+        state,
+        episode,
+        previous_episodes,
+        entity_types,
+        clients=clients,
+        **_policy_kwargs(prompt_attributes),
+    )
+    await _apply_dedupe_resolutions(
+        node_resolutions,
+        extracted_nodes,
+        indexes,
+        state,
+        episode,
+        previous_episodes,
+        entity_types,
+        identity_gate_hook,
+        identity_gate_edges,
+        filter_scope,
+    )
+
+
 async def _resolve_unresolved_indices(
-    llm_client: LLMClient,
     extracted_nodes: list[EntityNode],
     candidate_nodes_by_extracted: list[list[EntityNode]],
     state: DedupResolutionState,
@@ -956,18 +1054,18 @@ async def _resolve_unresolved_indices(
     identity_gate_hook: IdentityGateHook | None,
     identity_gate_edges: list[EntityEdge] | None,
     *,
-    clients: GraphitiClients | None = None,
+    clients: GraphitiClients,
+    filter_scope: _FilterScope | None = None,
     prompt_attributes: PromptAttributes = 'all',
 ) -> None:
-    """Resolve the batch's current unresolved indices via the dedupe LLM.
+    """Resolve the current unresolved indices with the dedupe model, bisecting a too-large request.
 
-    On :class:`GraphitiRequestTooLargeError` the unresolved index subset is
-    bisected at its stable midpoint and each half is resolved recursively;
-    each retry's dedupe candidate index is rebuilt only from the candidate
-    pools belonging to that subset (order and dedup semantics preserved). If a
-    singleton subset still raises, the exception propagates unchanged.
-    Semantic search, candidate filtering, and deterministic similarity are
-    never rerun here — they completed before LLM escalation.
+    On `GraphitiRequestTooLargeError` the unresolved indices are split at the midpoint and each
+    half is resolved on its own, with a candidate list built from that half's pools only. A
+    single node that is still too large propagates the error. The `try` covers the model
+    request alone: it changes no state, so the retry cannot run a hook twice. An error raised
+    by a hook or by result handling is outside it and propagates unchanged. Search, filtering
+    and similarity are not repeated.
     """
     if not state.unresolved_indices:
         return
@@ -979,32 +1077,24 @@ async def _resolve_unresolved_indices(
             for candidate in candidate_nodes_by_extracted[idx]
         ]
     )
-    # Pass `prompt_attributes` only when it is not the default, so the call of today stays the same.
-    policy_kwargs: dict[str, Any] = (
-        {'prompt_attributes': prompt_attributes} if prompt_attributes != 'all' else {}
-    )
+    indexes = build_candidate_indexes(llm_candidate_nodes)
     try:
-        await _resolve_with_llm(
-            llm_client,
+        node_resolutions = await _request_dedupe_resolutions(
             extracted_nodes,
-            _build_candidate_indexes(llm_candidate_nodes),
+            indexes,
             state,
             episode,
             previous_episodes,
             entity_types,
-            identity_gate_hook=identity_gate_hook,
-            identity_gate_edges=identity_gate_edges,
             clients=clients,
-            **policy_kwargs,
+            **_policy_kwargs(prompt_attributes),
         )
     except GraphitiRequestTooLargeError:
         if len(state.unresolved_indices) == 1:
             raise
         midpoint = len(state.unresolved_indices) // 2
-        for subset in (
-            state.unresolved_indices[:midpoint],
-            state.unresolved_indices[midpoint:],
-        ):
+        for subset in (state.unresolved_indices[:midpoint], state.unresolved_indices[midpoint:]):
+            # Shares the result containers with `state`, so every half commits into it.
             sub_state = DedupResolutionState(
                 resolved_nodes=state.resolved_nodes,
                 uuid_map=state.uuid_map,
@@ -1012,7 +1102,6 @@ async def _resolve_unresolved_indices(
                 duplicate_pairs=state.duplicate_pairs,
             )
             await _resolve_unresolved_indices(
-                llm_client,
                 extracted_nodes,
                 candidate_nodes_by_extracted,
                 sub_state,
@@ -1022,8 +1111,23 @@ async def _resolve_unresolved_indices(
                 identity_gate_hook,
                 identity_gate_edges,
                 clients=clients,
-                **policy_kwargs,
+                filter_scope=filter_scope,
+                **_policy_kwargs(prompt_attributes),
             )
+        return
+
+    await _apply_dedupe_resolutions(
+        node_resolutions,
+        extracted_nodes,
+        indexes,
+        state,
+        episode,
+        previous_episodes,
+        entity_types,
+        identity_gate_hook,
+        identity_gate_edges,
+        filter_scope,
+    )
 
 
 async def _pre_resolve_nodes(
@@ -1035,13 +1139,10 @@ async def _pre_resolve_nodes(
     entity_types: dict[str, type[BaseModel]] | None,
     edges: list[EntityEdge] | None,
 ) -> dict[int, EntityNode]:
-    """Run the pre-resolution hook once per extracted node before search.
+    """Run the pre-resolution hook once per extracted node, before any search.
 
-    Returns a mapping of extracted-node index to the caller-supplied resolved
-    node for indices that did not defer. The hook context is frozen but its
-    contents are borrowed (shared with the in-flight call; read-only by
-    contract). Invalid hook return shapes raise ``TypeError``; hook
-    exceptions propagate unchanged.
+    Returns extracted-node index -> caller-supplied node for the nodes that did not defer.
+    A bad return shape raises `TypeError`; a hook exception propagates unchanged.
     """
     pre_resolved: dict[int, EntityNode] = {}
     for idx, node in enumerate(extracted_nodes):
@@ -1050,9 +1151,9 @@ async def _pre_resolve_nodes(
                 extracted_node=node,
                 clients=clients,
                 episode=episode,
-                previous_episodes=(previous_episodes if previous_episodes is not None else []),
+                previous_episodes=previous_episodes if previous_episodes is not None else [],
                 entity_types=entity_types,
-                edges=(edges if edges is not None else []),
+                edges=edges if edges is not None else [],
             )
         )
         resolved = evaluate_pre_resolution_result(result)
@@ -1068,63 +1169,37 @@ async def resolve_extracted_nodes(
     previous_episodes: list[EpisodicNode] | None = None,
     entity_types: dict[str, type[BaseModel]] | None = None,
     existing_nodes_override: list[EntityNode] | None = None,
+    identity_properties: dict[str, list[str]] | None = None,
+    trace: 'ResolutionTrace | None' = None,
+    *,
     identity_gate_hook: IdentityGateHook | None = None,
     identity_gate_edges: list[EntityEdge] | None = None,
     candidate_filter_hook: CandidateFilterHook | None = None,
     node_pre_resolution_hook: NodePreResolutionHook | None = None,
     node_pre_resolution_edges: list[EntityEdge] | None = None,
-    identity_properties: dict[str, list[str]] | None = None,
-    trace: 'ResolutionTrace | None' = None,
     prompt_attributes: PromptAttributes = 'all',
 ) -> tuple[list[EntityNode], dict[str, str], list[tuple[EntityNode, EntityNode]]]:
     """Resolve nodes with semantic retrieval first, then deterministic and LLM dedup.
 
-    When ``identity_gate_hook`` is provided, it gates each valid LLM-proposed merge
-    (see :mod:`graphiti_core.identity_gate`); ``identity_gate_edges`` carries the
-    request-local extracted/precomputed edge evidence exposed to the hook as an
-    ordinary argument. When the hook is absent, behavior is unchanged.
-
-    When ``candidate_filter_hook`` is provided, it is invoked exactly once per
-    unique merged candidate per extracted node — after semantic search results
-    and ``existing_nodes_override`` have been merged and deduplicated, before
-    deterministic exact/fuzzy handling or LLM candidate indexing (see
-    :mod:`graphiti_core.candidate_filter`). ``EXCLUDE`` removes the candidate
-    from that extracted node's pool; when all candidates are excluded, the
-    extracted node keeps Graphiti's ordinary no-candidate behavior (kept as a
-    new node) and neither the dedupe LLM nor the identity gate runs for it.
-    When the hook is absent, behavior is unchanged.
-
-    When ``node_pre_resolution_hook`` is provided, it is invoked exactly once
-    per extracted node before any semantic candidate search (see
-    :mod:`graphiti_core.node_pre_resolution`). It must return a
-    ``PreResolutionResult``: ``DEFER`` (with ``resolved_node=None``) leaves
-    ordinary resolution; ``RESOLVE`` carries the resolved ``EntityNode``,
-    which marks the node pre-resolved: it is excluded from candidate
-    search, candidate filtering, deterministic similarity, and the dedupe
-    LLM, and is committed to the final resolved state, uuid map, and
-    duplicate bookkeeping exactly once (a duplicate pair is recorded when the
-    resolved UUID differs from the extracted UUID). Any other return type or
-    invalid decision/payload combination raises ``TypeError``. The hook
-    context's edge evidence comes exclusively from
-    ``node_pre_resolution_edges`` — never from ``identity_gate_edges`` — and
-    ``node_pre_resolution_edges`` is used only when the hook is configured.
-    When the hook is absent, behavior is unchanged.
-
-    When the dedupe LLM request raises
-    :class:`~graphiti_core.errors.GraphitiRequestTooLargeError`, the
-    unresolved index batch is bisected at its stable midpoint and each half is
-    resolved recursively. Each retry's candidate index is rebuilt only from
-    the candidate pools of that subset; candidate order and dedup semantics
-    are preserved; identity-gate configuration is forwarded to every LLM
-    call. Semantic search, candidate filtering, and deterministic similarity
-    run exactly once before LLM escalation and are never rerun on split. If a
-    singleton batch still raises, the exception propagates unchanged. Without
-    the exception, the ordinary one-request path is behavior-identical.
+    Hooks (all optional; unset means upstream behaviour; see their modules):
+    - `node_pre_resolution_hook` runs once per node before any search. A RESOLVE node is left
+      out of every candidate lookup (identity properties, exact name, semantic), the filter,
+      the similarity rule and the dedupe model. Its edge evidence is
+      `node_pre_resolution_edges`, never `identity_gate_edges`.
+    - `candidate_filter_hook` runs once per unique candidate per node, before the similarity
+      rule and the dedupe prompt. An excluded candidate can never be chosen for that node,
+      also not when the model picks it from the merged candidate list of another node.
+    - `identity_gate_hook` gates each valid merge the dedupe model proposes; `identity_gate_edges`
+      is its edge evidence.
+    A dedupe request that is too large is split in halves (see `_resolve_unresolved_indices`).
 
     When `trace` is given, it records the candidates that each extracted node saw and
-    one `PatchNode` operation for each extracted node that resolved to a candidate.
+    one `PatchNode` operation for each extracted node that resolved to a candidate. It also
+    records the exact-name lookup (`record_name_lookup`).
+
+    `prompt_attributes='declared'` shows the dedupe prompt only the attributes that the entity
+    type of each candidate declares (see `prompt_attributes_for_node`).
     """
-    edges = node_pre_resolution_edges if node_pre_resolution_edges is not None else []
     pre_resolved: dict[int, EntityNode] = {}
     if node_pre_resolution_hook is not None:
         pre_resolved = await _pre_resolve_nodes(
@@ -1134,20 +1209,21 @@ async def resolve_extracted_nodes(
             episode,
             previous_episodes,
             entity_types,
-            edges,
+            node_pre_resolution_edges,
         )
 
-    # Only ordinary (non-pre-resolved) nodes are searched; results are
-    # realigned to original extracted-node order with empty pools for
-    # pre-resolved indices.
+    # Passed only when set, so a call without a trace is the call of upstream.
+    collect_trace_kwargs: dict[str, Any] = {} if trace is None else {'trace': trace}
+    # Pre-resolved nodes are not searched; pools are realigned with empty ones for them.
     ordinary_nodes = [node for idx, node in enumerate(extracted_nodes) if idx not in pre_resolved]
     searched_pools = (
-        await _collect_candidate_nodes(
+        await collect_candidate_nodes(
             clients,
             ordinary_nodes,
             existing_nodes_override=existing_nodes_override,
             identity_properties=identity_properties,
-            **_kwargs_if(trace is not None, trace=trace),
+            entity_types=entity_types,
+            **collect_trace_kwargs,
         )
         if ordinary_nodes
         else []
@@ -1156,11 +1232,20 @@ async def resolve_extracted_nodes(
     candidate_nodes_by_extracted: list[list[EntityNode]] = [
         [] if idx in pre_resolved else next(searched_iter) for idx in range(len(extracted_nodes))
     ]
+    excluded_candidates: dict[int, set[str]] = {}
     if candidate_filter_hook is not None:
+        unfiltered = candidate_nodes_by_extracted
         candidate_nodes_by_extracted = [
             await _apply_candidate_filter(candidate_filter_hook, node, candidates)
-            for node, candidates in zip(extracted_nodes, candidate_nodes_by_extracted, strict=True)
+            for node, candidates in zip(extracted_nodes, unfiltered, strict=True)
         ]
+        for idx, (before, after) in enumerate(
+            zip(unfiltered, candidate_nodes_by_extracted, strict=True)
+        ):
+            kept = {candidate.uuid for candidate in after}
+            dropped = {candidate.uuid for candidate in before} - kept
+            if dropped:
+                excluded_candidates[idx] = dropped
 
     # The record is before the resolution, which promotes labels of candidates in memory.
     if trace is not None:
@@ -1178,7 +1263,9 @@ async def resolve_extracted_nodes(
         identity_gate_hook=identity_gate_hook,
         identity_gate_edges=identity_gate_edges,
         pre_resolved=pre_resolved,
-        prompt_attributes=prompt_attributes,
+        candidate_filter_hook=candidate_filter_hook,
+        excluded_candidates=excluded_candidates,
+        **_policy_kwargs(prompt_attributes),
     )
 
 
@@ -1186,8 +1273,8 @@ async def resolve_nodes_with_candidates(
     clients: GraphitiClients,
     extracted_nodes: list[EntityNode],
     candidate_nodes_by_extracted: list[list[EntityNode]],
-    episode: EpisodicNode | None = None,
-    previous_episodes: list[EpisodicNode] | None = None,
+    episode: EpisodicNode | None,
+    previous_episodes: list[EpisodicNode] | None,
     entity_types: dict[str, type[BaseModel]] | None = None,
     identity_properties: dict[str, list[str]] | None = None,
     *,
@@ -1195,19 +1282,20 @@ async def resolve_nodes_with_candidates(
     identity_gate_hook: IdentityGateHook | None = None,
     identity_gate_edges: list[EntityEdge] | None = None,
     pre_resolved: dict[int, EntityNode] | None = None,
+    candidate_filter_hook: CandidateFilterHook | None = None,
+    excluded_candidates: dict[int, set[str]] | None = None,
     prompt_attributes: PromptAttributes = 'all',
 ) -> tuple[list[EntityNode], dict[str, str], list[tuple[EntityNode, EntityNode]]]:
     """Resolve nodes against given candidates: identity rule, similarity rule, then LLM.
 
     `candidate_nodes_by_extracted` has one candidate list for each extracted node.
 
-    Archolith fork: `identity_gate_hook` / `identity_gate_edges` gate each LLM-proposed merge
-    and `pre_resolved` (extracted-node index to node, from the node pre-resolution hook) is
-    committed before resolution; the candidate pools of those indices must be empty. The dedupe
-    LLM step bisects on `GraphitiRequestTooLargeError` (see `resolve_extracted_nodes`).
+    `pre_resolved` (extracted-node index -> node, from the pre-resolution hook) is committed
+    first; the pools of those indices must be empty. `identity_gate_hook` gates each model
+    proposed merge. `candidate_filter_hook` is only used to judge a candidate that the model
+    picks for a node whose own pool lacks it; the pools must already be filtered, and
+    `excluded_candidates` (index -> uuids the filter refused) spares the repeat call.
     """
-    llm_client = clients.llm_client
-
     state = DedupResolutionState(
         resolved_nodes=[None] * len(extracted_nodes),
         uuid_map={},
@@ -1227,11 +1315,13 @@ async def resolve_nodes_with_candidates(
         if not candidates:
             continue
 
-        indexes = _build_candidate_indexes(candidates)
+        indexes = build_candidate_indexes(candidates)
         local_state = DedupResolutionState(
             resolved_nodes=[None], uuid_map={}, unresolved_indices=[]
         )
-        _resolve_with_identity_properties([node], indexes, local_state, identity_properties)
+        _resolve_with_identity_properties(
+            [node], indexes, local_state, identity_properties, entity_types
+        )
         if local_state.resolved_nodes[0] is not None:
             _commit_resolution(
                 state,
@@ -1242,7 +1332,7 @@ async def resolve_nodes_with_candidates(
             )
             continue
 
-        _resolve_with_similarity([node], indexes, local_state)
+        _resolve_with_similarity([node], indexes, local_state, entity_types)
         if local_state.resolved_nodes[0] is not None:
             _commit_resolution(
                 state,
@@ -1256,20 +1346,31 @@ async def resolve_nodes_with_candidates(
         state.unresolved_indices.append(idx)
 
     if state.unresolved_indices:
+        llm_candidate_nodes = _merge_candidate_nodes(
+            [
+                candidate
+                for idx in state.unresolved_indices
+                for candidate in candidate_nodes_by_extracted[idx]
+            ]
+        )
         if trace is not None:
             # The dedupe prompt shows the merged candidates to each unresolved node.
-            llm_candidate_nodes = _merge_candidate_nodes(
-                [
-                    candidate
-                    for idx in state.unresolved_indices
-                    for candidate in candidate_nodes_by_extracted[idx]
-                ]
-            )
             for idx in state.unresolved_indices:
                 trace.record_node_candidates(extracted_nodes[idx].uuid, llm_candidate_nodes)
             trace.node_llm_calls += 1
+        filter_scope = (
+            _FilterScope(
+                hook=candidate_filter_hook,
+                pool={
+                    idx: {candidate.uuid for candidate in candidates}
+                    for idx, candidates in enumerate(candidate_nodes_by_extracted)
+                },
+                excluded={idx: set(uuids) for idx, uuids in (excluded_candidates or {}).items()},
+            )
+            if candidate_filter_hook is not None
+            else None
+        )
         await _resolve_unresolved_indices(
-            llm_client,
             extracted_nodes,
             candidate_nodes_by_extracted,
             state,
@@ -1279,7 +1380,8 @@ async def resolve_nodes_with_candidates(
             identity_gate_hook,
             identity_gate_edges,
             clients=clients,
-            **_kwargs_if(prompt_attributes != 'all', prompt_attributes=prompt_attributes),
+            filter_scope=filter_scope,
+            **_policy_kwargs(prompt_attributes),
         )
 
     if not state.unresolved_indices and not any(candidate_nodes_by_extracted):
@@ -1327,29 +1429,62 @@ def _entity_type_for_node(
 ) -> type[BaseModel] | None:
     if entity_types is None:
         return None
-    type_name = next((label for label in node.labels if label in entity_types), None)
-    return entity_types.get(type_name) if type_name is not None else None
+    type_name = most_specific_entity_type_name(node.labels, entity_types)
+    if type_name is None:
+        return None
+
+    entity_type = entity_types[type_name]
+    parent_types: list[str] = []
+    visited = {type_name}
+    current = type_name
+    while current in entity_types:
+        parent = parent_entity_type(entity_types[current])
+        if not parent or parent not in entity_types or parent in visited:
+            break
+        visited.add(parent)
+        parent_types.append(parent)
+        current = parent
+
+    base_types: list[type[BaseModel]] = [entity_type]
+    for parent_type in parent_types:
+        parent_model = entity_types[parent_type]
+        if parent_model not in entity_type.__mro__ and parent_model not in base_types:
+            base_types.append(parent_model)
+
+    if len(base_types) == 1:
+        return entity_type
+    merged_config: dict[str, Any] = {}
+    for parent_type in reversed(parent_types):
+        merged_config.update(entity_types[parent_type].model_config)
+    merged_config.update(entity_type.model_config)
+    return new_class(
+        f'{type_name}WithAncestors',
+        tuple(base_types),
+        exec_body=lambda namespace: namespace.update(
+            {'model_config': merged_config, '__module__': entity_type.__module__}
+        ),
+    )
 
 
 async def extract_attributes_only_from_nodes(
     clients: GraphitiClients,
     nodes: list[EntityNode],
-    episode: EpisodicNode | list[EpisodicNode] | None = None,
-    previous_episodes: list[EpisodicNode] | None = None,
+    episode: EpisodicNode | list[EpisodicNode] | None,
+    previous_episodes: list[EpisodicNode] | None,
     entity_types: dict[str, type[BaseModel]] | None = None,
     validate_shape: bool = True,
     prompt_attributes: PromptAttributes = 'all',
 ) -> list[EntityNode]:
-    if not nodes:
+    """Extract node attributes and optionally defer entity-type validation until resolution."""
+    if not nodes or not entity_types:
         return nodes
 
     extraction_inputs: list[tuple[EntityNode, type[BaseModel]]] = []
     for node in nodes:
         entity_type = _entity_type_for_node(node, entity_types)
         if entity_type is None or len(entity_type.model_fields) == 0:
-            # Archolith fork (installer #15): no typed schema, no LLM call. Pre-existing
-            # attributes are kept and assigned back as a defensive shallow copy (absent
-            # attributes become {}), so the node never aliases the caller's mapping.
+            # No typed schema, no model call. Keep the stored attributes as a shallow copy, so
+            # the node never aliases a mapping its caller still holds.
             node.attributes = dict(node.attributes or {})
             continue
         extraction_inputs.append((node, entity_type))
@@ -1360,14 +1495,14 @@ async def extract_attributes_only_from_nodes(
     attribute_results = await semaphore_gather(
         *[
             _extract_entity_attributes(
-                clients.llm_client,
                 node,
                 episode,
                 previous_episodes,
                 entity_type,
                 clients=clients,
                 validate_shape=validate_shape,
-                **_kwargs_if(prompt_attributes != 'all', prompt_attributes=prompt_attributes),
+                entity_types=entity_types,
+                **_policy_kwargs(prompt_attributes),
             )
             for node, entity_type in extraction_inputs
         ],
@@ -1389,49 +1524,43 @@ async def extract_attributes_only_from_nodes(
 async def extract_attributes_from_nodes(
     clients: GraphitiClients,
     nodes: list[EntityNode],
-    episode: EpisodicNode | list[EpisodicNode] | None = None,
-    previous_episodes: list[EpisodicNode] | None = None,
+    episode: EpisodicNode | list[EpisodicNode] | None,
+    previous_episodes: list[EpisodicNode] | None,
     entity_types: dict[str, type[BaseModel]] | None = None,
-    should_summarize_node: NodeSummaryFilter | None = None,
     edges: list[EntityEdge] | None = None,
-    skip_fact_appending: bool = False,
-    include_type_descriptions: bool = False,
-    skip_attribute_extraction: bool = False,
     prompt_attributes: PromptAttributes = 'all',
 ) -> list[EntityNode]:
-    llm_client = clients.llm_client
+    """Extract attributes, summaries, and embeddings for resolved nodes.
+
+    This path validates attributes against each entity type. The pre-resolution identity pass
+    uses `extract_attributes_only_from_nodes` with `validate_shape=False`.
+    """
     embedder = clients.embedder
 
     # Pre-build edges lookup for O(E + N) instead of O(N * E)
     edges_by_node = _build_edges_by_node(edges)
 
-    if not skip_attribute_extraction:
-        await extract_attributes_only_from_nodes(
-            clients,
-            nodes,
-            episode,
-            previous_episodes,
-            entity_types,
-            **_kwargs_if(prompt_attributes != 'all', prompt_attributes=prompt_attributes),
-        )
-
-    # Extract summaries in batch
-    await _extract_entity_summaries_batch(
-        llm_client,
+    await extract_attributes_only_from_nodes(
+        clients,
         nodes,
         episode,
         previous_episodes,
-        should_summarize_node,
+        entity_types,
+        **_policy_kwargs(prompt_attributes),
+    )
+
+    # Extract summaries in batch
+    await _extract_entity_summaries_batch(
+        clients,
+        nodes,
+        episode,
+        previous_episodes,
         edges_by_node,
-        skip_fact_appending=skip_fact_appending,
-        entity_types=entity_types if include_type_descriptions else None,
-        clients=clients,
+        skip_fact_appending=False,
+        entity_types=entity_types,
+        include_type_descriptions=False,
         max_coroutines=getattr(clients, 'max_coroutines', None),
-        **(
-            {'prompt_attributes': prompt_attributes, 'declared_entity_types': entity_types}
-            if prompt_attributes != 'all'
-            else {}
-        ),
+        **_policy_kwargs(prompt_attributes),
     )
 
     await create_entity_node_embeddings(embedder, nodes)
@@ -1440,49 +1569,47 @@ async def extract_attributes_from_nodes(
 
 
 async def _extract_entity_attributes(
-    llm_client: LLMClient,
     node: EntityNode,
     episode: EpisodicNode | list[EpisodicNode] | None,
     previous_episodes: list[EpisodicNode] | None,
     entity_type: type[BaseModel] | None,
     *,
-    clients: GraphitiClients | None = None,
+    clients: GraphitiClients,
     validate_shape: bool = True,
+    entity_types: dict[str, type[BaseModel]] | None = None,
     prompt_attributes: PromptAttributes = 'all',
 ) -> dict[str, Any]:
     if entity_type is None or len(entity_type.model_fields) == 0:
-        # No typed schema: preserve any pre-existing attributes rather than
-        # clobbering them. Return a defensive shallow copy so callers assigning
-        # this result back cannot alias the original mapping.
+        # No applicable type means nothing to extract, not "extracted nothing": return the
+        # node's prior attributes so the caller's assignment leaves them untouched. Returning
+        # {} here would clear attributes a previous typed pass stored on a deduplicated node.
         return dict(node.attributes or {})
 
-    shown_attributes = node.attributes
+    # `prior_attributes` stays complete: it is the base of the merge below. Only the prompt
+    # is filtered, so an undeclared stored attribute survives the call.
+    prior_attributes = decode_nested_attribute_values(node.attributes or {}, entity_type)
+    shown_attributes = prior_attributes
     if prompt_attributes == 'declared':
         shown_attributes = {
-            key: value
-            for key, value in (node.attributes or {}).items()
-            if key in entity_type.model_fields
+            key: value for key, value in prior_attributes.items() if key in entity_type.model_fields
         }
     attributes_context = _build_episode_context(
         # should not include summary
         node_data={
             'name': node.name,
-            'entity_types': node.labels,
-            'attributes': without_merge_lineage(shown_attributes),
+            'entity_types': sorted(_entity_type_labels_for_node(node, entity_types)),
+            'attributes': attributes_for_prompt(shown_attributes),
         },
         episode=episode,
         previous_episodes=previous_episodes,
     )
 
     llm_response = await generate_prompt_response(
-        llm_client,
+        clients,
         'extract_nodes.extract_attributes',
-        prompt_library.extract_nodes.extract_attributes,
         attributes_context,
-        clients=clients,
         response_model=entity_type,
         model_size=ModelSize.small,
-        group_id=node.group_id,
         attribute_extraction=True,
     )
     # Overlay merge: cap-dropped or LLM-omitted fields keep prior values.
@@ -1490,7 +1617,7 @@ async def _extract_entity_attributes(
     merged, _ = apply_capped_attributes(
         llm_response,
         entity_type,
-        node.attributes,
+        prior_attributes,
         merge_mode='overlay',
         prompt_name='extract_nodes.extract_attributes',
         entity_uuid=node.uuid,
@@ -1507,19 +1634,17 @@ async def _extract_entity_attributes(
 
 
 async def _extract_entity_summaries_batch(
-    llm_client: LLMClient,
+    clients: GraphitiClients,
     nodes: list[EntityNode],
     episode: EpisodicNode | list[EpisodicNode] | None,
     previous_episodes: list[EpisodicNode] | None,
-    should_summarize_node: NodeSummaryFilter | None,
     edges_by_node: dict[str, list[EntityEdge]],
     *,
     skip_fact_appending: bool = False,
     entity_types: dict[str, type[BaseModel]] | None = None,
-    clients: GraphitiClients | None = None,
+    include_type_descriptions: bool = True,
     max_coroutines: int | None = None,
     prompt_attributes: PromptAttributes = 'all',
-    declared_entity_types: dict[str, type[BaseModel]] | None = None,
 ) -> None:
     """Extract summaries for multiple entities in batched LLM calls.
 
@@ -1527,18 +1652,13 @@ async def _extract_entity_summaries_batch(
     facts appended directly without an LLM call.  Nodes needing summarization are
     partitioned into flights of MAX_NODES and processed with separate LLM calls.
 
-    When skip_fact_appending is True, the raw fact-append shortcut is bypassed and all
-    nodes are routed through LLM summarization using an episode-based prompt that
-    matches the async graph summary worker.
+    When skip_fact_appending is True, every node uses the
+    extract_entity_summaries_from_episodes prompt.
     """
     # Determine which nodes need LLM summarization vs direct edge fact appending
     nodes_needing_llm: list[EntityNode] = []
 
     for node in nodes:
-        # Check if node should be summarized at all
-        if should_summarize_node is not None and not await should_summarize_node(node):
-            continue
-
         if skip_fact_appending:
             # Always route through LLM — no raw fact concatenation.
             if episode is not None or node.summary:
@@ -1578,15 +1698,14 @@ async def _extract_entity_summaries_batch(
     await semaphore_gather(
         *[
             _process_summary_flight(
-                llm_client,
                 flight,
                 episode,
                 previous_episodes,
                 use_episode_prompt=skip_fact_appending,
                 entity_types=entity_types,
+                include_type_descriptions=include_type_descriptions,
                 clients=clients,
-                prompt_attributes=prompt_attributes,
-                declared_entity_types=declared_entity_types,
+                **_policy_kwargs(prompt_attributes),
             )
             for flight in node_flights
         ],
@@ -1595,24 +1714,37 @@ async def _extract_entity_summaries_batch(
 
 
 async def _process_summary_flight(
-    llm_client: LLMClient,
     nodes: list[EntityNode],
     episode: EpisodicNode | list[EpisodicNode] | None,
     previous_episodes: list[EpisodicNode] | None,
     *,
     use_episode_prompt: bool = False,
     entity_types: dict[str, type[BaseModel]] | None = None,
-    clients: GraphitiClients | None = None,
+    include_type_descriptions: bool = True,
+    clients: GraphitiClients,
     prompt_attributes: PromptAttributes = 'all',
-    declared_entity_types: dict[str, type[BaseModel]] | None = None,
 ) -> None:
     """Process a single flight of nodes for batch summarization."""
     # Build entity type descriptions from docstrings, stripping GOOD/BAD
     # few-shot examples that are intended for extraction prompts only.
     entity_type_descriptions: dict[str, str] = {}
-    if entity_types is not None:
-        for type_name, type_model in entity_types.items():
-            if type_model.__doc__:
+    node_type_labels = {
+        node.uuid: _entity_type_labels_for_node(node, entity_types) for node in nodes
+    }
+    if include_type_descriptions and entity_types is not None:
+        has_subtype_nodes = any(
+            entity_type_depth(label, entity_types) > 0
+            for labels in node_type_labels.values()
+            for label in labels
+        )
+        type_names = (
+            dict.fromkeys(labels[-1] for labels in node_type_labels.values() if labels)
+            if has_subtype_nodes
+            else entity_types
+        )
+        for type_name in type_names:
+            type_model = entity_types.get(type_name)
+            if type_model is not None and type_model.__doc__:
                 entity_type_descriptions[type_name] = _truncate_type_description(type_model.__doc__)
 
     # Build context for batch summarization
@@ -1620,10 +1752,8 @@ async def _process_summary_flight(
         {
             'name': node.name,
             'summary': node.summary,
-            'entity_types': node.labels,
-            'attributes': prompt_attributes_for_node(
-                node, declared_entity_types, prompt_attributes
-            ),
+            'entity_types': sorted(node_type_labels[node.uuid]),
+            'attributes': prompt_attributes_for_node(node, entity_types, prompt_attributes),
         }
         for node in nodes
     ]
@@ -1652,25 +1782,17 @@ async def _process_summary_flight(
         'entity_type_descriptions': entity_type_descriptions,
     }
 
-    # Get group_id from the first node (all nodes in a batch should have same group_id)
-    group_id = nodes[0].group_id if nodes else None
-
     if use_episode_prompt:
-        legacy_prompt = prompt_library.extract_nodes.extract_entity_summaries_from_episodes
         prompt_name = 'extract_nodes.extract_entity_summaries_from_episodes'
     else:
-        legacy_prompt = prompt_library.extract_nodes.extract_summaries_batch
         prompt_name = 'extract_nodes.extract_summaries_batch'
 
     llm_response = await generate_prompt_response(
-        llm_client,
+        clients,
         prompt_name,
-        legacy_prompt,
         batch_context,
-        clients=clients,
         response_model=SummarizedEntities,
         model_size=ModelSize.small,
-        group_id=group_id,
     )
 
     # Build case-insensitive name -> nodes mapping (handles duplicates)

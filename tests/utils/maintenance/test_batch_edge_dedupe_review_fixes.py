@@ -1,97 +1,73 @@
-"""Regression tests for the PR #34 review fixes (menhir#91 Path B).
+"""Regression tests for the PR #34 review fixes (F10), ported to the 1.0.1 APIs.
 
-Each test names the review finding it covers.
+Each test names the review finding it covers. The fork's
+``test_batch_prompt_rules_match_resolve_edge`` lives in
+``tests/prompts/test_dedupe_edges_batch_prompt.py``.
 """
 
 from __future__ import annotations
 
-import re
-from datetime import datetime, timezone
+import json
+import logging
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
-import httpx
-import openai
 import pytest
 from pydantic import ValidationError
 
 from graphiti_core.edge_expiry import EdgeExpiryContext, EdgeExpiryDecision
 from graphiti_core.edges import EntityEdge
+from graphiti_core.errors import GraphitiRequestTooLargeError
+from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.ingestion.change_set import ResolutionTrace
-from graphiti_core.nodes import EntityNode, EpisodicNode
+from graphiti_core.llm_client.errors import (
+    EmptyResponseError,
+    OutputTruncatedError,
+    RateLimitError,
+    RefusalError,
+)
 from graphiti_core.prompts import dedupe_edges
 from graphiti_core.prompts.dedupe_edges import EdgeDuplicateBatch
-from graphiti_core.prompts.lib import validate_prompt_library
+from graphiti_core.prompts.lib import (
+    PROMPT_GROUPS,
+    default_chat_prompt_library,
+    validate_prompt_library,
+)
 from graphiti_core.prompts.models import ChatPrompt
-from graphiti_core.search.search_config import SearchResults
 from graphiti_core.utils.maintenance import edge_operations as edge_ops
 from graphiti_core.utils.maintenance.edge_operations import (
+    EdgeDecision,
     _can_batch_edge_dedupe,
-    _resolve_edge_dedupe_batch_chunk,
-    resolve_extracted_edge,
+    _resolve_edge_dedupe_chunk,
     resolve_extracted_edges,
+)
+from tests.utils.maintenance.batch_edge_dedupe_helpers import (
+    BATCH,
+    SINGLE,
+    RecordingLLM,
+    SearchStub,
+    install,
+    make_edge,
+    make_episode,
+    make_nodes,
+    ts,
 )
 
 
-def _ts(year: int, month: int = 1, day: int = 1) -> datetime:
-    return datetime(year, month, day, tzinfo=timezone.utc)
-
-
-def _edge(
-    uuid: str,
-    src: str,
-    tgt: str,
-    fact: str,
-    *,
-    valid_at: datetime | None = None,
-    invalid_at: datetime | None = None,
-) -> EntityEdge:
-    return EntityEdge(
-        uuid=uuid,
-        source_node_uuid=src,
-        target_node_uuid=tgt,
-        name='RELATES_TO',
-        group_id='',
-        fact=fact,
-        episodes=[],
-        created_at=_ts(2026),
-        valid_at=valid_at,
-        invalid_at=invalid_at,
+def _clients(
+    monkeypatch: pytest.MonkeyPatch, search: SearchStub, llm: RecordingLLM
+) -> GraphitiClients:
+    """``install`` plus the driver, embedder and tracer stubs ``resolve_extracted_edges`` reads."""
+    clients = install(monkeypatch, search, llm)
+    return clients.model_copy(
+        update={
+            'driver': MagicMock(),
+            'embedder': MagicMock(),
+            'cross_encoder': MagicMock(),
+            'tracer': MagicMock(),
+        }
     )
-
-
-def _episode() -> EpisodicNode:
-    return EpisodicNode(
-        uuid='ep-1',
-        name='Episode',
-        group_id='',
-        source='message',
-        source_description='chat',
-        content='content',
-        valid_at=_ts(2026, 6, 1),
-    )
-
-
-def _nodes(*uuids: str) -> list[EntityNode]:
-    return [EntityNode(uuid=u, name=u, group_id='', labels=['Entity']) for u in uuids]
-
-
-def _clients(generate: Any) -> SimpleNamespace:
-    llm_client = MagicMock()
-    llm_client.generate_response = AsyncMock(side_effect=generate)
-    return SimpleNamespace(
-        driver=MagicMock(), llm_client=llm_client, embedder=MagicMock(), cross_encoder=MagicMock()
-    )
-
-
-def _stale_only_search(stale: EntityEdge) -> AsyncMock:
-    async def fake_search(_clients, _query, *, search_filter=None, **_kwargs):
-        if getattr(search_filter, 'edge_source_node_uuids', None):
-            return SearchResults(edges=[])
-        return SearchResults(edges=[stale])
-
-    return AsyncMock(side_effect=fake_search)
 
 
 class _RecordingExpiryHook:
@@ -104,69 +80,95 @@ class _RecordingExpiryHook:
 
 
 # F1: an edge whose only candidates the prefilter drops still gets own-end expiry and the hook.
-async def test_prefilter_emptied_edge_with_own_end_is_expired_and_hook_consulted(monkeypatch):
-    monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
-    stale = _edge(
-        'stale', 'a', 'c', 'Alice used RabbitMQ', valid_at=_ts(2024), invalid_at=_ts(2025)
+@pytest.mark.asyncio
+async def test_prefilter_emptied_edge_with_own_end_is_expired_and_hook_consulted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale = make_edge(
+        'stale', 'a', 'c', 'Alice used RabbitMQ', valid_at=ts(2024), invalid_at=ts(2025)
     )
-    monkeypatch.setattr(edge_ops, 'search', _stale_only_search(stale))
-    clients = _clients(AsyncMock(side_effect=AssertionError('no model call expected')))
+    search = SearchStub(wide={'Alice uses Kafka': [stale]})
+    llm = RecordingLLM()
+    clients = _clients(monkeypatch, search, llm)
     hook = _RecordingExpiryHook()
-    extracted = _edge(
-        'new', 'a', 'b', 'Alice uses Kafka', valid_at=_ts(2026, 6, 1), invalid_at=_ts(2026, 9, 1)
+    extracted = make_edge(
+        'new', 'a', 'b', 'Alice uses Kafka', valid_at=ts(2026, 6, 1), invalid_at=ts(2026, 9, 1)
     )
 
-    resolved, invalidated, new_edges = await resolve_extracted_edges(
-        clients, [extracted], _episode(), _nodes('a', 'b', 'c'), {}, {}, edge_expiry_hook=hook
+    resolved, invalidated, _new_edges = await resolve_extracted_edges(
+        clients,
+        [extracted],
+        make_episode(),
+        make_nodes('a', 'b', 'c'),
+        {},
+        {},
+        edge_expiry_hook=hook,
+        batch_edge_dedupe=True,
     )
 
-    clients.llm_client.generate_response.assert_not_awaited()
+    assert llm.calls == []
     assert [e.uuid for e in resolved] == ['new']
     assert resolved[0].expired_at is not None
     assert [c.resolved_edge.uuid for c in hook.contexts] == ['new']
     assert invalidated == []
-    assert stale.invalid_at == _ts(2025)
+    assert stale.invalid_at == ts(2025)
 
 
-# F1 on the single-edge path (add_triplet uses resolve_extracted_edge).
-async def test_single_edge_path_prefilter_emptied_edge_is_expired():
-    stale = _edge(
-        'stale', 'a', 'c', 'Alice used RabbitMQ', valid_at=_ts(2024), invalid_at=_ts(2025)
+# F1 with the switch on and one edge: the prefilter, not the single-edge path, empties it.
+@pytest.mark.asyncio
+async def test_single_edge_batch_path_prefilter_emptied_edge_is_expired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale = make_edge(
+        'stale', 'a', 'c', 'Alice used RabbitMQ', valid_at=ts(2024), invalid_at=ts(2025)
     )
-    clients = _clients(AsyncMock(side_effect=AssertionError('no model call expected')))
-    extracted = _edge(
-        'new', 'a', 'b', 'Alice uses Kafka', valid_at=_ts(2026, 6, 1), invalid_at=_ts(2026, 9, 1)
+    search = SearchStub(wide={'Alice uses Kafka': [stale]})
+    llm = RecordingLLM()
+    clients = _clients(monkeypatch, search, llm)
+    extracted = make_edge(
+        'new', 'a', 'b', 'Alice uses Kafka', valid_at=ts(2026, 6, 1), invalid_at=ts(2026, 9, 1)
     )
 
-    resolved, invalidated, _duplicates = await resolve_extracted_edge(
-        clients.llm_client, extracted, [], [stale], _episode()
+    resolved, invalidated, _new_edges = await resolve_extracted_edges(
+        clients,
+        [extracted],
+        make_episode(),
+        make_nodes('a', 'b', 'c'),
+        {},
+        {},
+        batch_edge_dedupe=True,
     )
 
-    assert resolved.uuid == 'new'
-    assert resolved.expired_at is not None
+    assert llm.calls == []
+    assert [e.uuid for e in resolved] == ['new']
+    assert resolved[0].expired_at is not None
     assert invalidated == []
 
 
 # N1: the trace records the candidates the prefilter dropped, so commit repair skips them.
-async def test_trace_records_candidates_before_prefilter(monkeypatch):
-    monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
-    stale = _edge(
-        'stale', 'a', 'c', 'Alice used RabbitMQ', valid_at=_ts(2024), invalid_at=_ts(2025)
+@pytest.mark.asyncio
+async def test_trace_records_candidates_before_prefilter(monkeypatch: pytest.MonkeyPatch) -> None:
+    stale = make_edge(
+        'stale', 'a', 'c', 'Alice used RabbitMQ', valid_at=ts(2024), invalid_at=ts(2025)
     )
-    monkeypatch.setattr(edge_ops, 'search', _stale_only_search(stale))
-    clients = _clients(AsyncMock(return_value={}))
+    search = SearchStub(wide={'Alice uses Kafka': [stale]})
+    llm = RecordingLLM()
+    clients = _clients(monkeypatch, search, llm)
     trace = ResolutionTrace()
 
     await resolve_extracted_edges(
         clients,
-        [_edge('new', 'a', 'b', 'Alice uses Kafka', valid_at=_ts(2026, 6, 1))],
-        _episode(),
-        _nodes('a', 'b', 'c'),
+        [make_edge('new', 'a', 'b', 'Alice uses Kafka', valid_at=ts(2026, 6, 1))],
+        make_episode(),
+        make_nodes('a', 'b', 'c'),
         {},
         {},
         trace=trace,
+        batch_edge_dedupe=True,
     )
 
+    # The candidate was dropped before the model saw it, yet the trace still lists it.
+    assert llm.calls == []
     assert trace.seen_invalidation_candidates == {'new': ['stale']}
 
 
@@ -182,38 +184,56 @@ async def test_trace_records_candidates_before_prefilter(monkeypatch):
         'junk',
     ],
 )
-def test_batch_response_rejects_malformed_entries(entry):
+def test_batch_response_rejects_malformed_entries(entry: Any) -> None:
     with pytest.raises(ValidationError):
         EdgeDuplicateBatch(edge_resolutions=[entry])
 
 
 def _chunk_inputs() -> tuple[list[EntityEdge], list[list[EntityEdge]], list[list[EntityEdge]]]:
     extracted = [
-        _edge('e0', 'a', 'b', 'New A', valid_at=_ts(2026, 6, 1)),
-        _edge('e1', 'a', 'c', 'New B', valid_at=_ts(2026, 6, 1)),
+        make_edge('e0', 'a', 'b', 'New A', valid_at=ts(2026, 6, 1)),
+        make_edge('e1', 'a', 'c', 'New B', valid_at=ts(2026, 6, 1)),
     ]
-    related = [[_edge('ca', 'a', 'b', 'Old A', valid_at=_ts(2025))], []]
-    existing = [[], [_edge('cb', 'a', 'd', 'Old B', valid_at=_ts(2025))]]
+    related = [[make_edge('ca', 'a', 'b', 'Old A', valid_at=ts(2025))], []]
+    existing = [[], [make_edge('cb', 'a', 'd', 'Old B', valid_at=ts(2025))]]
     return extracted, related, existing
 
 
+def _chunk_clients(
+    monkeypatch: pytest.MonkeyPatch, batch: Any
+) -> tuple[GraphitiClients, RecordingLLM]:
+    llm = RecordingLLM(batch=batch)
+    return install(monkeypatch, SearchStub(), llm), llm
+
+
+def _assert_no_fact_text(log_text: str) -> None:
+    for fact in ('New A', 'New B', 'Old A', 'Old B'):
+        assert fact not in log_text, fact
+
+
 # F2 through the chunk: an omitted field rejects the chunk rather than meaning "no decision".
-async def test_batch_chunk_with_missing_fields_falls_back():
+@pytest.mark.asyncio
+async def test_batch_chunk_with_missing_fields_falls_back(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     extracted, related, existing = _chunk_inputs()
-    llm_client = MagicMock()
-    llm_client.generate_response = AsyncMock(
-        return_value={
+
+    def batch(_messages: list[Any]) -> dict[str, Any]:
+        return {
             'edge_resolutions': [
                 {'request_id': 0},
                 {'request_id': 1, 'duplicate_facts': [], 'contradicted_facts': []},
             ]
         }
-    )
 
-    assert (
-        await _resolve_edge_dedupe_batch_chunk(llm_client, [0, 1], extracted, related, existing)
-        is None
-    )
+    clients, _llm = _chunk_clients(monkeypatch, batch)
+
+    with caplog.at_level(logging.WARNING):
+        result = await _resolve_edge_dedupe_chunk(clients, [0, 1], extracted, related, existing)
+
+    assert result is None
+    assert caplog.records
+    _assert_no_fact_text(caplog.text)
 
 
 # F4: an idx outside a request's own range rejects the chunk.
@@ -236,115 +256,186 @@ async def test_batch_chunk_with_missing_fields_falls_back():
         ],
     ],
 )
-async def test_batch_chunk_out_of_range_idx_falls_back(resolutions):
+@pytest.mark.asyncio
+async def test_batch_chunk_out_of_range_idx_falls_back(
+    monkeypatch: pytest.MonkeyPatch, resolutions: list[dict[str, Any]]
+) -> None:
     extracted, related, existing = _chunk_inputs()
-    llm_client = MagicMock()
-    llm_client.generate_response = AsyncMock(return_value={'edge_resolutions': resolutions})
+    clients, _llm = _chunk_clients(monkeypatch, lambda _messages: {'edge_resolutions': resolutions})
 
-    assert (
-        await _resolve_edge_dedupe_batch_chunk(llm_client, [0, 1], extracted, related, existing)
-        is None
-    )
+    assert await _resolve_edge_dedupe_chunk(clients, [0, 1], extracted, related, existing) is None
 
 
-async def test_batch_chunk_in_range_answers_are_accepted():
+@pytest.mark.asyncio
+async def test_batch_chunk_in_range_answers_are_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     extracted, related, existing = _chunk_inputs()
-    llm_client = MagicMock()
-    llm_client.generate_response = AsyncMock(
-        return_value={
+
+    def batch(_messages: list[Any]) -> dict[str, Any]:
+        return {
             'edge_resolutions': [
                 {'request_id': 0, 'duplicate_facts': [0], 'contradicted_facts': []},
                 {'request_id': 1, 'duplicate_facts': [], 'contradicted_facts': [0]},
             ]
         }
-    )
 
-    result = await _resolve_edge_dedupe_batch_chunk(
-        llm_client, [0, 1], extracted, related, existing
-    )
+    clients, _llm = _chunk_clients(monkeypatch, batch)
+
+    result = await _resolve_edge_dedupe_chunk(clients, [0, 1], extracted, related, existing)
 
     assert result is not None
     assert result[0].duplicate_facts == [0]
     assert result[1].contradicted_facts == [0]
 
 
-_REQUEST = httpx.Request('POST', 'https://api.openai.com/v1/chat/completions')
+# F6: provider and quota failures propagate; a bad response shape falls back.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'error', [RateLimitError('429'), RuntimeError('transport down')], ids=['rate_limit', 'runtime']
+)
+async def test_batch_chunk_propagates_provider_errors(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    extracted, related, existing = _chunk_inputs()
+
+    def batch(_messages: list[Any]) -> dict[str, Any]:
+        raise error
+
+    clients, _llm = _chunk_clients(monkeypatch, batch)
+
+    with pytest.raises(type(error)):
+        await _resolve_edge_dedupe_chunk(clients, [0, 1], extracted, related, existing)
 
 
-# F6: provider, quota and transport failures propagate; a bad response shape falls back.
+# Reversed rule: only parse and answer-shape errors fall back; every other error propagates,
+# and it reaches the caller of resolve_extracted_edges with no per-edge call.
+@pytest.mark.asyncio
+async def test_non_fallback_error_propagates_out_of_resolve_extracted_edges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cand_a = make_edge('ca', 'a', 'b', 'Existing A', valid_at=ts(2025, 1, 1))
+    cand_b = make_edge('cb', 'a', 'c', 'Existing B', valid_at=ts(2025, 1, 1))
+    e0 = make_edge('e0', 'a', 'b', 'New A', valid_at=ts(2026, 6, 1))
+    e1 = make_edge('e1', 'a', 'c', 'New B', valid_at=ts(2026, 6, 1))
+
+    def batch(_messages: list[Any]) -> dict[str, Any]:
+        raise RuntimeError('boom')
+
+    llm = RecordingLLM(
+        single=lambda _messages: {'duplicate_facts': [], 'contradicted_facts': []}, batch=batch
+    )
+    clients = _clients(monkeypatch, SearchStub(pair={e0.fact: [cand_a], e1.fact: [cand_b]}), llm)
+
+    with pytest.raises(RuntimeError):
+        await resolve_extracted_edges(
+            clients,
+            [e0, e1],
+            make_episode(),
+            make_nodes('a', 'b', 'c'),
+            {},
+            {},
+            batch_edge_dedupe=True,
+        )
+    assert llm.names == [BATCH]
+
+
+def _validation_error() -> ValidationError:
+    try:
+        EdgeDuplicateBatch(**{'edge_resolutions': [{'request_id': 0}]})
+    except ValidationError as error:
+        return error
+    raise AssertionError('expected EdgeDuplicateBatch to reject the entry')
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'error',
     [
-        openai.APIConnectionError(request=_REQUEST),
-        openai.APIStatusError(
-            'payment required', response=httpx.Response(402, request=_REQUEST), body=None
-        ),
-        httpx.ConnectError('down', request=_REQUEST),
+        _validation_error(),
+        json.JSONDecodeError('bad json', '{', 0),
+        EmptyResponseError('empty output'),
+        OutputTruncatedError('truncated output'),
+        RefusalError('refused'),
+        GraphitiRequestTooLargeError('too large'),
     ],
+    ids=['validation', 'json_decode', 'empty', 'truncated', 'refusal', 'too_large'],
 )
-async def test_batch_chunk_propagates_provider_errors(error):
+async def test_batch_chunk_falls_back_on_listed_errors_and_logs_no_fact_text(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: Exception
+) -> None:
     extracted, related, existing = _chunk_inputs()
-    llm_client = MagicMock()
-    llm_client.generate_response = AsyncMock(side_effect=error)
 
-    with pytest.raises(type(error)):
-        await _resolve_edge_dedupe_batch_chunk(llm_client, [0, 1], extracted, related, existing)
+    def batch(_messages: list[Any]) -> dict[str, Any]:
+        raise error
 
+    clients, _llm = _chunk_clients(monkeypatch, batch)
 
-async def test_batch_chunk_falls_back_on_non_provider_error():
-    extracted, related, existing = _chunk_inputs()
-    llm_client = MagicMock()
-    llm_client.generate_response = AsyncMock(side_effect=ValueError('unparseable output'))
+    with caplog.at_level(logging.WARNING):
+        result = await _resolve_edge_dedupe_chunk(clients, [0, 1], extracted, related, existing)
 
-    assert (
-        await _resolve_edge_dedupe_batch_chunk(llm_client, [0, 1], extracted, related, existing)
-        is None
-    )
+    assert result is None
+    assert caplog.records
+    _assert_no_fact_text(caplog.text)
 
 
-# N4: replacing decide_edge_against_candidates turns batching off.
-def test_replacing_decide_function_disables_batching(monkeypatch):
-    assert _can_batch_edge_dedupe(None)
+# N4: replacing either module resolver turns batching off.
+@pytest.mark.parametrize(
+    'function_name', ['decide_edge_against_candidates', '_dedupe_extracted_edge']
+)
+def test_replacing_resolver_function_disables_batching(
+    monkeypatch: pytest.MonkeyPatch, function_name: str
+) -> None:
+    clients = install(monkeypatch, SearchStub(), RecordingLLM())
+    assert _can_batch_edge_dedupe(clients)
 
     async def replacement(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError('not called')
 
-    monkeypatch.setattr(edge_ops, 'decide_edge_against_candidates', replacement)
+    monkeypatch.setattr(edge_ops, function_name, replacement)
 
-    assert not _can_batch_edge_dedupe(None)
+    assert not _can_batch_edge_dedupe(clients)
 
 
 # N3: a replacement with upstream's signature (no precomputed_decision) still works per-edge.
-async def test_upstream_signature_decide_replacement_is_called_without_new_kwarg(monkeypatch):
+@pytest.mark.asyncio
+async def test_upstream_signature_decide_replacement_is_called_without_new_kwarg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     original = edge_ops.decide_edge_against_candidates
     seen_kwargs: list[dict[str, Any]] = []
 
     async def upstream_signature(
-        llm_client, extracted_edge, related_edges, existing_edges, *, clients=None
-    ):
+        extracted_edge: EntityEdge,
+        related_edges: list[EntityEdge],
+        existing_edges: list[EntityEdge],
+        *,
+        clients: GraphitiClients,
+    ) -> EdgeDecision:
         seen_kwargs.append({'clients': clients})
-        return await original(
-            llm_client, extracted_edge, related_edges, existing_edges, clients=clients
-        )
+        return await original(extracted_edge, related_edges, existing_edges, clients=clients)
 
     monkeypatch.setattr(edge_ops, 'decide_edge_against_candidates', upstream_signature)
-    clients = _clients(AsyncMock(return_value={'duplicate_facts': [], 'contradicted_facts': []}))
-    candidate = _edge('c', 'a', 'b', 'Old fact', valid_at=_ts(2025))
+    candidate = make_edge('c', 'a', 'b', 'Old fact', valid_at=ts(2025))
+    llm = RecordingLLM()
+    clients = _clients(monkeypatch, SearchStub(), llm)
 
-    resolved, _invalidated, _duplicates = await resolve_extracted_edge(
-        clients.llm_client,
-        _edge('new', 'a', 'b', 'New fact', valid_at=_ts(2026, 6, 1)),
+    resolved, invalidated, _duplicates = await edge_ops.resolve_extracted_edge(
+        clients,
+        make_edge('new', 'a', 'b', 'New fact', valid_at=ts(2026, 6, 1)),
         [candidate],
         [],
-        _episode(),
+        make_episode(),
     )
 
     assert resolved.uuid == 'new'
-    assert len(seen_kwargs) == 1
+    assert seen_kwargs == [{'clients': clients}]
+    assert llm.names == [SINGLE]
+    assert invalidated == []
 
 
 # F10: a prompt library written before the batch prompt existed stays valid.
-def test_custom_dedupe_edges_prompts_without_batch_method_instantiates():
+def test_custom_dedupe_edges_prompts_without_batch_method_instantiates() -> None:
     class OldPrompts(dedupe_edges.DedupeEdgesPrompts):
         def resolve_edge(self, context: dict[str, Any]) -> ChatPrompt:
             return ChatPrompt.from_messages(dedupe_edges.resolve_edge(context))
@@ -352,62 +443,21 @@ def test_custom_dedupe_edges_prompts_without_batch_method_instantiates():
     OldPrompts()
 
 
-def test_duck_typed_library_without_batch_prompt_validates():
-    from graphiti_core.prompts.lib import PROMPT_GROUPS, prompt_library
-
-    groups = {}
-    for group_name, function_names in PROMPT_GROUPS.items():
-        source = getattr(prompt_library, group_name)
-        groups[group_name] = SimpleNamespace(
+def test_duck_typed_library_without_batch_prompt_validates() -> None:
+    groups = {
+        group_name: SimpleNamespace(
             **{
-                name: getattr(source, name)
+                name: getattr(getattr(default_chat_prompt_library, group_name), name)
                 for name in function_names
                 if (group_name, name) != ('dedupe_edges', 'resolve_edges_batch')
             }
         )
+        for group_name, function_names in PROMPT_GROUPS.items()
+    }
+    specs = {
+        name: spec
+        for name, spec in default_chat_prompt_library.specs.items()
+        if name != 'dedupe_edges.resolve_edges_batch'
+    }
 
-    validate_prompt_library(SimpleNamespace(**groups))
-
-
-# F3: the batch prompt applies resolve_edge's dedupe and contradiction policy and its examples.
-_SHARED_RULES = [
-    'NEVER mark facts as contradicted unless the new fact explicitly makes the old fact false.',
-    'NEVER mark facts as duplicates if they have key differences, particularly around numeric values, '
-    'dates, or key qualifiers.',
-    'represents identical factual information as any fact in',
-    'Do NOT treat additional activity, progress, status, or project-update facts as contradictions of '
-    'role, ownership, responsibility, membership, or assignment facts.',
-    'A contradiction requires explicit evidence that the old fact stopped being true or was replaced, '
-    'such as clear termination, replacement, transfer, or mutually exclusive current-state language.',
-    'Do NOT infer contradiction from recency alone, episode dates, meeting dates, weekly snapshots,',
-    'can be both a duplicate AND contradicted only when the same assertion is restated with an explicit '
-    'incompatible change.',
-    '(including clear paraphrases with the exact same meaning, dates, and quantities)',
-    'even if the wording looks identical.',
-    'Do NOT mark additive facts as contradictions when both can remain true simultaneously (for example, '
-    'speaking multiple languages or working on multiple projects).',
-]
-
-
-def _flat(messages: list[Any]) -> str:
-    return ' '.join(' '.join(message.content for message in messages).split())
-
-
-def test_batch_prompt_rules_match_resolve_edge():
-    single = _flat(
-        dedupe_edges.resolve_edge(
-            {'existing_edges': [], 'edge_invalidation_candidates': [], 'new_edge': 'x'}
-        )
-    )
-    batch = _flat(dedupe_edges.resolve_edges_batch({'edge_requests': []}))
-
-    for rule in _SHARED_RULES:
-        assert rule in single, rule
-        assert rule in batch, rule
-    # Every example fact resolve_edge teaches with is taught in the batch prompt too.
-    example_facts = re.findall(
-        r'"([^"]+)"', dedupe_edges._RESOLVE_EDGE_SYSTEM_PROMPT.split('<EXAMPLE>')[1]
-    )
-    assert len(example_facts) >= 8
-    for fact in example_facts:
-        assert f'"{fact}"' in dedupe_edges._RESOLVE_EDGES_BATCH_SYSTEM_PROMPT, fact
+    validate_prompt_library(SimpleNamespace(**groups, specs=specs))

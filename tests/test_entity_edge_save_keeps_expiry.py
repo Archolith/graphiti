@@ -15,9 +15,7 @@ from graphiti_core.models.edges.edge_db_queries import (
 
 NEO4J_QUERIES = [
     ('$edge_data', get_entity_edge_save_query(GraphProvider.NEO4J)),
-    ('$edge_data', get_entity_edge_save_query(GraphProvider.NEO4J, has_aoss=True)),
     ('edge', get_entity_edge_save_bulk_query(GraphProvider.NEO4J)),
-    ('edge', get_entity_edge_save_bulk_query(GraphProvider.NEO4J, has_aoss=True)),
 ]
 
 

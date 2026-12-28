@@ -13,14 +13,20 @@ authoritative for Graphiti source and testing conventions; these docs add fork c
 
 ## Role
 
-This directory documents the Archolith soft fork of Graphiti (maintained for Menhir) at baseline upstream
-`getzep/graphiti` tag `v0.30.2`, exact commit `eaa4128681bc53487138a4bbc22d58336ebe70d2`, on branch `menhir/main`.
+This directory documents the Archolith fork of Graphiti (maintained for Menhir). The line on branch `menhir/v1` is
+upstream `getzep/graphiti` tag `v1.0.1` (commit `946db6b`) plus the fork behaviour ported as one commit per unit
+(`git log -n 20 --oneline 946db6b..HEAD`). The package is `archolith-graphiti-core` `1.0.1.post1`; it imports as
+`graphiti_core`.
 
 ## Fork Boundary
 
 - `origin` is `Archolith/graphiti` (public fork); `upstream` is `getzep/graphiti`.
-- Menhir consumes this fork by exact commit SHA only — never a moving branch or tag.
-- Native extraction, resolution and request-guard hooks are implemented; Menhir consumes them through policy adapters.
+- Menhir consumes the published PyPI package `archolith-graphiti-core` at an exact version. It does not pin a commit.
+  A `v*.*.*` tag triggers `.github/workflows/release-graphiti-core.yml`, which checks the tag against `pyproject.toml`
+  and publishes. Nothing from `menhir/v1` is released yet.
+- Native extraction, resolution, edge and request-guard hooks are implemented; Menhir consumes them through policy adapters.
+  They run in serial `add_episode` only (see `architecture.md`, "Where fork options are refused").
+- The FalkorDB engine must be 6.x. Never run this line on engine 4.22.
 - Every fork customization commit must be labeled exactly one of: `upstream bug fix` | `Menhir policy divergence` |
   `provider compatibility` | `temporary workaround`.
 - Never blindly merge upstream `main` into the maintenance line; assess, cherry-pick or rebase in a separate worktree,
@@ -28,9 +34,9 @@ This directory documents the Archolith soft fork of Graphiti (maintained for Men
 
 ## Branch / Worktree Rule
 
-The canonical clone stays on `main` (the upstream mirror). All fork work lands on the single long-lived branch
-`menhir/main`; releases are cut from it with `v*` tags. The former `menhir/0.29.3` and `menhir/0.30.2` lines were
-consolidated into `menhir/main` on 2026-09-30. Do fork work only in isolated worktrees branched from `menhir/main`.
+`menhir/main` is the release base: releases are cut from it with `v*` tags. `menhir/v1` is the 1.0.1 port; it is not
+merged or released yet. The canonical clone stays on `main` (the upstream mirror). Do fork work only in isolated
+worktrees branched from the branch you are changing.
 
 ## Structural Ingest Deferral
 

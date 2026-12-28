@@ -2,7 +2,7 @@
 seeded uuids and the `prompt_attributes` policy. No database and no model call."""
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -13,13 +13,15 @@ from pydantic import BaseModel
 import graphiti_core.graphiti as graphiti_module
 from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.driver.driver import GraphProvider
+from graphiti_core.driver.falkordb.operations.entity_node_ops import FalkorEntityNodeOperations
+from graphiti_core.driver.operations.graph_ops import GraphMaintenanceOperations
+from graphiti_core.driver.operations.search_ops import SearchOperations
 from graphiti_core.edges import EntityEdge
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.graphiti import Graphiti
 from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.ingestion import ConcurrentIngestionConfig
 from graphiti_core.ingestion.change_set import ResolutionTrace
-from graphiti_core.llm_client import LLMClient
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
 from graphiti_core.search import search_utils
 from graphiti_core.search.search_filters import SearchFilters
@@ -29,12 +31,13 @@ from graphiti_core.utils.maintenance import edge_operations as edge_ops
 from graphiti_core.utils.maintenance import node_operations as node_ops
 from graphiti_core.utils.maintenance.dedup_helpers import (
     DedupResolutionState,
-    _build_candidate_indexes,
+    build_candidate_indexes,
 )
+from graphiti_core.utils.maintenance.edge_operations import build_episodic_edges
 from graphiti_core.utils.maintenance.graph_data_operations import retrieve_episodes
 
 GROUP = 'replay_group'
-T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+T0 = datetime(2026, 1, 1, tzinfo=UTC)
 T1 = T0 + timedelta(days=3)
 
 
@@ -61,6 +64,16 @@ def make_episode(uuid: str = 'ep1') -> EpisodicNode:
     )
 
 
+def make_clients(llm_client: Mock | None = None) -> SimpleNamespace:
+    """The parts of `GraphitiClients` the stubbed node operations read."""
+    return SimpleNamespace(
+        driver=MagicMock(),
+        llm_client=llm_client if llm_client is not None else MagicMock(),
+        embedder=MagicMock(),
+        cross_encoder=MagicMock(),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Trace hooks
 # ---------------------------------------------------------------------------
@@ -81,11 +94,11 @@ def test_trace_records_context_episodes_endpoint_and_name_lookups_even_when_empt
     assert trace.name_lookups == [(['Ana'], [GROUP], [])]
 
 
-async def test_exact_name_lookup_is_reported_to_the_trace_with_empty_pools(monkeypatch):
+async def test_exact_name_lookup_is_reported_to_the_trace_with_empty_pools():
     found = EntityNode(uuid='stored', name='Ana', group_id=GROUP)
     lookup = AsyncMock(side_effect=[[found], []])
-    monkeypatch.setattr(EntityNode, 'get_by_names', lookup)
-    clients = SimpleNamespace(driver=MagicMock())
+    clients = make_clients()
+    clients.driver.entity_node_ops.get_by_names = lookup
     nodes = [EntityNode(uuid='x1', name='Ana', group_id=GROUP)]
 
     trace = ResolutionTrace()
@@ -110,19 +123,18 @@ async def test_collect_candidate_nodes_forwards_trace_only_when_set(monkeypatch)
 
     monkeypatch.setattr(node_ops, '_collect_exact_name_candidate_nodes', fake_exact)
     monkeypatch.setattr(node_ops, '_semantic_candidate_search', AsyncMock(return_value=[[]]))
-    clients = SimpleNamespace(driver=MagicMock())
+    clients = make_clients()
     nodes = [EntityNode(uuid='x1', name='Ana', group_id=GROUP)]
 
-    await node_ops._collect_candidate_nodes(clients, nodes)
+    await node_ops.collect_candidate_nodes(clients, nodes)
     trace = ResolutionTrace()
-    await node_ops._collect_candidate_nodes(clients, nodes, trace=trace)
+    await node_ops.collect_candidate_nodes(clients, nodes, trace=trace)
     assert seen == [{}, {'trace': trace}]
 
 
 async def test_edge_resolution_reports_endpoint_lookup_with_and_without_result(monkeypatch):
     stored = EntityNode(uuid='b', name='b', group_id=GROUP)
     get_by_uuids = AsyncMock(side_effect=[[stored], []])
-    monkeypatch.setattr(EntityNode, 'get_by_uuids', get_by_uuids)
     # Stop after the lookup: the rest of resolution is not under test.
     monkeypatch.setattr(edge_ops, 'enforce_edge_type_signatures', Mock(side_effect=StopLookup))
     edge = EntityEdge(
@@ -134,9 +146,8 @@ async def test_edge_resolution_reports_endpoint_lookup_with_and_without_result(m
         fact='f',
         created_at=T0,
     )
-    clients = SimpleNamespace(
-        driver=MagicMock(), llm_client=MagicMock(), embedder=MagicMock(), cross_encoder=MagicMock()
-    )
+    clients = make_clients()
+    clients.driver.entity_node_ops.get_by_uuids = get_by_uuids
     nodes = [EntityNode(uuid='a', name='a', group_id=GROUP)]
     trace = ResolutionTrace()
     for _ in range(2):
@@ -155,33 +166,27 @@ async def test_edge_resolution_reports_endpoint_lookup_with_and_without_result(m
 def make_graphiti(concurrent: bool = False) -> tuple[Graphiti, Mock]:
     driver = Mock()
     driver._database = GROUP
+    # The seeded-uuid check reads the stored rows of the seeded uuids; nothing is stored here.
+    driver.entity_node_ops.get_by_uuids = AsyncMock(return_value=[])
+    driver.entity_edge_ops.get_by_uuids = AsyncMock(return_value=[])
     graphiti = Graphiti.__new__(Graphiti)
     graphiti.driver = driver
     graphiti.tracer = NoOpTracer()
     graphiti.clients = GraphitiClients.model_construct(
         driver=driver,
-        llm_client=Mock(spec=LLMClient),
         embedder=Mock(spec=EmbedderClient),
         cross_encoder=Mock(spec=CrossEncoderClient),
         tracer=graphiti.tracer,
+        llm_runtime=Mock(),
     )
-    for name in (
-        'single_episode_extraction_hook',
-        'identity_gate_hook',
-        'candidate_filter_hook',
-        'node_pre_resolution_hook',
-        'edge_expiry_hook',
-        'edge_invalidation_hook',
-    ):
-        setattr(graphiti, name, None)
-    graphiti.preserved_edge_attributes = frozenset()
     graphiti.max_coroutines = None
     graphiti.store_raw_episode_content = True
+    graphiti.concurrent_ingestion = ConcurrentIngestionConfig(window=4) if concurrent else None
+    graphiti._concurrent_ingestor = None
     if concurrent:
-        graphiti.concurrent_ingestion = ConcurrentIngestionConfig(window=4)
-    ingestor = Mock()
-    ingestor.add_episode = AsyncMock(return_value=object())
-    graphiti._concurrent_ingestor = ingestor
+        ingestor = Mock()
+        ingestor.add_episode = AsyncMock(return_value=object())
+        graphiti._concurrent_ingestor = ingestor
     return graphiti, driver
 
 
@@ -207,7 +212,7 @@ async def call_add_episode(graphiti: Graphiti, **kwargs):
 )
 async def test_concurrent_path_rejects_the_replay_seams(kwargs):
     graphiti, _ = make_graphiti(concurrent=True)
-    with pytest.raises(ValueError, match='not supported with concurrent ingestion'):
+    with pytest.raises(ValueError, match='add_episode with concurrent ingestion does not support'):
         await call_add_episode(graphiti, **kwargs)
     graphiti._concurrent_ingestor.add_episode.assert_not_awaited()
 
@@ -225,17 +230,8 @@ async def test_unknown_prompt_attributes_policy_is_rejected():
         await call_add_episode(graphiti, prompt_attributes='everything')
 
 
-def stub_pipeline(
-    monkeypatch,
-    graphiti: Graphiti,
-    driver: Mock,
-    previous: list[EpisodicNode],
-    middle_uuid: str | None = None,
-):
-    """Replace every I/O stage of add_episode. Returns the record of what each stage got.
-
-    `middle_uuid` gives the second extracted node that uuid, as an extraction hook that binds a
-    reserved identity would."""
+def stub_pipeline(monkeypatch, graphiti: Graphiti, driver: Mock, previous: list[EpisodicNode]):
+    """Replace every I/O stage of add_episode. Returns the record of what each stage got."""
     record: dict[str, Any] = {}
     clients = graphiti.clients
 
@@ -245,8 +241,6 @@ def stub_pipeline(
 
     def extraction(episode, *_args, **_kwargs):
         nodes = [EntityNode(name=name, group_id=GROUP, labels=['Entity']) for name in 'ABC']
-        if middle_uuid is not None:
-            nodes[1].uuid = middle_uuid
         edges = [
             EntityEdge(
                 group_id=GROUP,
@@ -289,8 +283,6 @@ def stub_pipeline(
     ):
         record['process_kwargs'] = kw
         record['node_index_map'] = dict(index_map)
-        from graphiti_core.utils.maintenance.edge_operations import build_episodic_edges
-
         episodic_edges = build_episodic_edges(nodes, [episode.uuid], now, index_map)
         if kw.get('uuid_seed') is not None:
             for index, edge in enumerate(episodic_edges):
@@ -373,50 +365,6 @@ async def test_uuid_seed_gives_the_same_uuids_twice_and_none_gives_random(monkey
     assert plain_a['extracted_nodes'] != plain_b['extracted_nodes']
 
 
-async def test_uuid_seed_preserve_keeps_a_reserved_uuid_and_the_other_seeded_uuids(monkeypatch):
-    runs = []
-    for preserve in (None, {'reserved-self'}, {'reserved-self'}):
-        graphiti, driver = make_graphiti()
-        record = stub_pipeline(monkeypatch, graphiti, driver, [], middle_uuid='reserved-self')
-        await call_add_episode(graphiti, uuid_seed='seed-1', uuid_seed_preserve=preserve)
-        runs.append(record)
-
-    unpreserved, first, second = runs
-    assert first['extracted_nodes'] == second['extracted_nodes']
-    assert first['edges'] == second['edges']
-    assert [u for u, _ in unpreserved['extracted_nodes']][1] == seeded_uuid('seed-1', 'node', 1)
-
-    node_uuids = [uuid for uuid, _ in first['extracted_nodes']]
-    assert node_uuids == [
-        seeded_uuid('seed-1', 'node', 0),
-        'reserved-self',
-        seeded_uuid('seed-1', 'node', 2),
-    ]
-    assert [(s, t) for _, s, t in first['edges']] == [
-        (node_uuids[0], 'reserved-self'),
-        ('reserved-self', node_uuids[2]),
-    ]
-    assert [u for u, _, _ in first['edges']] == [u for u, _, _ in unpreserved['edges']]
-    assert sorted(first['node_index_map']) == sorted(node_uuids)
-
-
-async def test_uuid_seed_preserve_needs_a_seed():
-    graphiti, _ = make_graphiti()
-    with pytest.raises(ValueError, match='uuid_seed_preserve needs uuid_seed'):
-        await call_add_episode(graphiti, uuid_seed_preserve={'x'})
-
-
-def test_reseed_preserve_does_not_move_the_other_uuids():
-    def build():
-        return [EntityNode(uuid=old, name=old, group_id=GROUP) for old in ('a', 'keep', 'c')]
-
-    plain, kept = build(), build()
-    reseed_extraction('s', plain)
-    node_map = reseed_extraction('s', kept, preserve={'keep', 'absent'})
-    assert [n.uuid for n in kept] == [plain[0].uuid, 'keep', plain[2].uuid]
-    assert 'keep' not in node_map
-
-
 def test_seeded_uuids_follow_input_order_not_the_old_uuids():
     def build(old_uuids):
         return [
@@ -459,23 +407,23 @@ def candidate(**attributes: Any) -> EntityNode:
 async def capture_dedupe_context(monkeypatch, node: EntityNode, policy: str | None) -> str:
     captured: dict = {}
 
-    async def fake_generate(llm_client, name, legacy_prompt, context, **kwargs):
+    async def fake_generate(clients, prompt_name, context, **kwargs):
         captured['context'] = context
         return {'entity_resolutions': [{'id': 0, 'name': 'Ana', 'duplicate_candidate_id': -1}]}
 
     monkeypatch.setattr(node_ops, 'generate_prompt_response', fake_generate)
-    indexes = _build_candidate_indexes([node])
+    indexes = build_candidate_indexes([node])
     extracted = [EntityNode(uuid='x1', name='Ana', group_id=GROUP, labels=['Entity', 'Person'])]
     state = DedupResolutionState(resolved_nodes=[None], uuid_map={}, unresolved_indices=[0])
     kwargs: dict = {} if policy is None else {'prompt_attributes': policy}
     await node_ops._resolve_with_llm(
-        MagicMock(max_tokens=1000),
         extracted,
         indexes,
         state,
         make_episode(),
         [],
         {'Person': Person},
+        clients=make_clients(MagicMock(max_tokens=1000)),
         **kwargs,
     )
     return json.dumps(captured['context'], sort_keys=True, default=str)
@@ -524,16 +472,19 @@ async def test_declared_policy_gives_no_attributes_to_an_untyped_node(monkeypatc
 async def capture_summary_context(monkeypatch, node: EntityNode, policy: str | None) -> str:
     captured: dict = {}
 
-    async def fake_generate(llm_client, name, legacy_prompt, context, **kwargs):
+    async def fake_generate(clients, prompt_name, context, **kwargs):
         captured['context'] = context
         return {'summaries': []}
 
     monkeypatch.setattr(node_ops, 'generate_prompt_response', fake_generate)
-    kwargs: dict = {}
-    if policy is not None:
-        kwargs = {'prompt_attributes': policy, 'declared_entity_types': {'Person': Person}}
+    kwargs: dict = {} if policy is None else {'prompt_attributes': policy}
     await node_ops._process_summary_flight(
-        MagicMock(), [node], make_episode(), [], entity_types={'Person': Person}, **kwargs
+        [node],
+        make_episode(),
+        [],
+        entity_types={'Person': Person},
+        clients=make_clients(MagicMock(max_tokens=1000)),
+        **kwargs,
     )
     return json.dumps(captured['context'], sort_keys=True, default=str)
 
@@ -572,8 +523,8 @@ async def test_all_policy_keeps_the_summary_prompt_of_upstream(monkeypatch):
 def fake_driver(provider: GraphProvider) -> Mock:
     driver = Mock()
     driver.provider = provider
-    driver.search_interface = None
-    driver.graph_operations_interface = None
+    driver.search_ops = SearchOperations()
+    driver.graph_ops = GraphMaintenanceOperations()
     driver.execute_query = AsyncMock(return_value=([], None, None))
     driver.build_fulltext_query = Mock(return_value='query')
     driver.fulltext_syntax = ''
@@ -605,17 +556,16 @@ async def test_node_searches_break_score_ties_on_uuid(provider):
 @pytest.mark.parametrize('provider', [GraphProvider.NEO4J, GraphProvider.FALKORDB])
 async def test_edge_searches_break_score_ties_on_uuid(provider):
     driver = fake_driver(provider)
-    await search_utils.edge_similarity_search(
-        driver, [0.1, 0.2], None, None, SearchFilters(), [GROUP], 5
-    )
+    await search_utils.edge_similarity_search(driver, [0.1, 0.2], SearchFilters(), [GROUP], 5)
     await search_utils.edge_fulltext_search(driver, 'ana', SearchFilters(), [GROUP], 5)
     assert_tied_scores_break_on_uuid(queries_of(driver), 'e')
 
 
 async def test_get_by_names_and_attribute_lookup_have_a_uuid_order():
     driver = fake_driver(GraphProvider.NEO4J)
-    await EntityNode.get_by_names(driver, ['Ana'], [GROUP])
-    await EntityNode.get_by_attribute_values(driver, GROUP, {'email': 'a@b.c'}, ['Person'], 5)
+    node_ops_impl = FalkorEntityNodeOperations()
+    await node_ops_impl.get_by_names(driver, ['Ana'], [GROUP])
+    await node_ops_impl.get_by_attribute_values(driver, GROUP, {'email': 'a@b.c'}, ['Person'], 5)
     queries = queries_of(driver)
     assert len(queries) == 2
     for query in queries:

@@ -14,58 +14,30 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import json
 from typing import Any
 
-from graphiti_core.edges import EntityEdge
+from graphiti_core.edges import EntityEdge, strip_entity_edge_reserved_keys
 from graphiti_core.helpers import parse_db_date
-from graphiti_core.nodes import CommunityNode, EntityNode, EpisodeType, EpisodicNode
+from graphiti_core.nodes import (
+    CommunityNode,
+    EntityNode,
+    EpisodeType,
+    EpisodicNode,
+    get_entity_node_from_record,
+)
 
 
 def entity_node_from_record(record: Any) -> EntityNode:
     """Parse an entity node from a database record."""
-    attributes = record['attributes']
-    attributes.pop('uuid', None)
-    attributes.pop('name', None)
-    attributes.pop('group_id', None)
-    attributes.pop('name_embedding', None)
-    attributes.pop('summary', None)
-    attributes.pop('created_at', None)
-    attributes.pop('labels', None)
-
-    labels = record.get('labels', [])
-    group_id = record.get('group_id')
-    dynamic_label = 'Entity_' + group_id.replace('-', '')
-    if dynamic_label in labels:
-        labels.remove(dynamic_label)
-
-    return EntityNode(
-        uuid=record['uuid'],
-        name=record['name'],
-        name_embedding=record.get('name_embedding'),
-        group_id=group_id,
-        labels=labels,
-        created_at=parse_db_date(record['created_at']),  # type: ignore[arg-type]
-        summary=record['summary'],
-        attributes=attributes,
-    )
+    # One implementation so the null-group-id resolver and the defensive copy apply to
+    # every driver, not only the ones that call nodes.get_entity_node_from_record.
+    return get_entity_node_from_record(record)
 
 
 def entity_edge_from_record(record: Any) -> EntityEdge:
     """Parse an entity edge from a database record."""
-    attributes = record['attributes']
-    attributes.pop('uuid', None)
-    attributes.pop('source_node_uuid', None)
-    attributes.pop('target_node_uuid', None)
-    attributes.pop('fact', None)
-    attributes.pop('fact_embedding', None)
-    attributes.pop('name', None)
-    attributes.pop('group_id', None)
-    attributes.pop('episodes', None)
-    attributes.pop('created_at', None)
-    attributes.pop('expired_at', None)
-    attributes.pop('valid_at', None)
-    attributes.pop('invalid_at', None)
-    attributes.pop('reference_time', None)
+    attributes = strip_entity_edge_reserved_keys(record['attributes'])
 
     edge = EntityEdge(
         uuid=record['uuid'],
@@ -83,7 +55,7 @@ def entity_edge_from_record(record: Any) -> EntityEdge:
         reference_time=parse_db_date(record.get('reference_time')),
         attributes=attributes,
     )
-    # Archolith fork (menhir#261): the save never recreates an edge loaded from the store.
+    # The save never recreates an edge loaded from the store.
     edge._loaded_from_store = True
     return edge
 
@@ -98,6 +70,10 @@ def episodic_node_from_record(record: Any) -> EpisodicNode:
     if valid_at is None:
         raise ValueError(f'valid_at cannot be None for episode {record.get("uuid", "unknown")}')
 
+    episode_metadata = record.get('episode_metadata')
+    if isinstance(episode_metadata, str):
+        episode_metadata = json.loads(episode_metadata)
+
     return EpisodicNode(
         content=record['content'],
         created_at=created_at,
@@ -108,6 +84,7 @@ def episodic_node_from_record(record: Any) -> EpisodicNode:
         name=record['name'],
         source_description=record['source_description'],
         entity_edges=record['entity_edges'],
+        episode_metadata=episode_metadata,
     )
 
 

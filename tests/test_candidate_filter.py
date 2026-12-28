@@ -10,9 +10,9 @@ Covers:
 - filter applies before deterministic exact/fuzzy handling and before LLM indexing
 - strict invalid-return TypeError and hook exception propagation; no cross-call leakage
 - Graphiti class-level __new__ default and real constructor storage
-- call-site wiring across single add_episode, bulk (extract/dedupe + resolve),
-  add_triplet, and direct resolver paths
-- composition with the D2 identity gate and request-local edge evidence
+- call-site wiring: serial add_episode; add_triplet and add_episode_bulk refuse a
+  configured hook before reading, writing, embedding or sending a model request
+- composition with the D2 identity gate
 """
 
 import ast
@@ -24,7 +24,6 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import pytest
 
 import graphiti_core.graphiti as graphiti_module
-import graphiti_core.utils.bulk_utils as bulk_utils
 from graphiti_core.candidate_filter import (
     CandidateFilterContext,
     CandidateFilterDecision,
@@ -34,13 +33,15 @@ from graphiti_core.cross_encoder import CrossEncoderClient
 from graphiti_core.driver.driver import GraphDriver
 from graphiti_core.edges import EntityEdge
 from graphiti_core.embedder import EmbedderClient
-from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
 from graphiti_core.graphiti import Graphiti
+from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.identity_gate import IdentityGateContext, IdentityGateDecision
 from graphiti_core.llm_client import LLMClient
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
-from graphiti_core.utils.bulk_utils import dedupe_nodes_bulk
+from graphiti_core.prompts import default_chat_prompt_library
+from graphiti_core.utils.bulk_utils import RawEpisode
 from graphiti_core.utils.maintenance.node_operations import resolve_extracted_nodes
+from tests.llm_runtime_helpers import make_llm_runtime
 
 GROUP_ID = 'filter_test_group'
 NOW = datetime(2026, 9, 14)
@@ -48,26 +49,24 @@ NOW = datetime(2026, 9, 14)
 
 def _make_clients():
     driver = MagicMock()
+    driver.execute_query = AsyncMock(return_value=([], None, None))
+    driver.entity_node_ops = MagicMock()
+    driver.entity_node_ops.get_by_attribute_values = AsyncMock(return_value=[])
+    driver.entity_node_ops.get_by_names = AsyncMock(return_value=[])
     embedder = MagicMock()
     cross_encoder = MagicMock()
     llm_client = MagicMock()
-    llm_client.max_tokens = 16384  # upstream 0.31.2 _resolve_with_llm reads max_tokens
-    llm_client.generate_response = AsyncMock()
-    return (
-        GraphitiClientsStub(driver, embedder, cross_encoder, llm_client),
-        llm_client.generate_response,
-    )
+    llm_client.max_tokens = 32768
+    llm_generate = AsyncMock()
+    llm_client.generate_response = llm_generate
 
-
-def GraphitiClientsStub(driver, embedder, cross_encoder, llm_client):
-    from graphiti_core.graphiti_types import GraphitiClients
-
-    return GraphitiClients.model_construct(
+    clients = GraphitiClients.model_construct(  # bypass validation to allow test doubles
         driver=driver,
         embedder=embedder,
         cross_encoder=cross_encoder,
-        llm_client=llm_client,
+        llm_runtime=make_llm_runtime(llm_client, library=default_chat_prompt_library),
     )
+    return clients, llm_generate
 
 
 def _make_episode(name: str = 'test_episode') -> EpisodicNode:
@@ -107,12 +106,20 @@ def _make_edge(source: EntityNode, target: EntityNode, fact: str) -> EntityEdge:
 
 
 def _make_full_graphiti(candidate_filter_hook=None, identity_gate_hook=None) -> Graphiti:
-    """Build a fully-constructed Graphiti without touching DB/network defaults."""
+    """Build a fully-constructed Graphiti without touching DB/network defaults.
+
+    Spec'd mocks satisfy GraphitiClients' runtime type validation; every
+    required attribute (including ``candidate_filter_hook``) is therefore
+    initialized exactly as production does.
+    """
+    llm_client = Mock(spec=LLMClient)
+    llm_client.max_tokens = 32768
+    llm_client.generate_response = AsyncMock()
     return Graphiti(
         graph_driver=Mock(spec=GraphDriver),
-        llm_client=Mock(spec=LLMClient),
         embedder=Mock(spec=EmbedderClient),
         cross_encoder=Mock(spec=CrossEncoderClient),
+        llm_runtime=make_llm_runtime(llm_client, library=default_chat_prompt_library),
         identity_gate_hook=identity_gate_hook,
         candidate_filter_hook=candidate_filter_hook,
     )
@@ -482,16 +489,22 @@ def test_graphiti_bypassing_init_defaults_to_no_hook():
     assert bare.candidate_filter_hook is None
 
 
+def _assert_no_side_effects(graphiti: Graphiti) -> None:
+    assert graphiti.driver.mock_calls == []
+    assert graphiti.embedder.mock_calls == []
+    assert graphiti.cross_encoder.mock_calls == []
+    graphiti.llm_runtime.client.generate_response.assert_not_called()
+
+
 async def _run_add_episode_wiring(monkeypatch, graphiti: Graphiti) -> dict:
-    """Run public add_episode with all extraction/resolution stubbed; capture resolver kwargs."""
+    """Run public add_episode with extraction/resolution stubbed; capture resolver kwargs."""
     node_a, node_b = _make_node('Alice'), _make_node('Bob')
     edge = _make_edge(node_a, node_b, 'Alice likes Bob')
-    precomputed_edges = [edge]
     episode = _make_episode()
     captured: dict = {}
 
-    async def fake_combined(clients, ep, previous_episodes, **kwargs):
-        return [node_a, node_b], precomputed_edges, {node_a.uuid: [0], node_b.uuid: [0]}
+    async def fake_extract_nodes(*args, **kwargs):
+        return [node_a, node_b], {node_a.uuid: [0], node_b.uuid: [0]}
 
     async def fake_resolve_nodes(
         clients, extracted_nodes, ep, previous_episodes, entity_types, **kwargs
@@ -499,36 +512,31 @@ async def _run_add_episode_wiring(monkeypatch, graphiti: Graphiti) -> dict:
         captured['kwargs'] = kwargs
         return [node_a, node_b], {}, []
 
-    async def fake_resolve_edges(clients, edges, ep, nodes, edge_types, edge_type_map):
+    async def fake_extract_edges(*args, **kwargs):
+        return [edge], []
+
+    async def fake_resolve_edges(clients, edges, ep, nodes, edge_types, edge_type_map, **kwargs):
         return edges, [], list(edges)
 
-    async def fake_extract_attributes(clients, nodes, ep, previous_episodes, entity_types, edges):
+    async def fake_extract_attributes(
+        clients, nodes, ep, previous_episodes, entity_types, edges=None
+    ):
         return nodes
 
-    async def fake_process_episode_data(
-        episode,
-        nodes,
-        entity_edges,
-        now,
-        group_id,
-        saga=None,
-        saga_previous_episode_uuid=None,
-        node_episode_index_map=None,
-        clients=None,
-    ):
-        return [], episode
-
-    monkeypatch.setattr(graphiti_module, 'extract_nodes_and_edges', fake_combined)
+    monkeypatch.setattr(graphiti_module, 'extract_nodes', fake_extract_nodes)
     monkeypatch.setattr(graphiti_module, 'resolve_extracted_nodes', fake_resolve_nodes)
+    monkeypatch.setattr(graphiti_module, 'extract_edges', fake_extract_edges)
     monkeypatch.setattr(graphiti_module, 'resolve_edge_pointers', lambda edges, uuid_map: edges)
     monkeypatch.setattr(graphiti_module, 'resolve_extracted_edges', fake_resolve_edges)
     monkeypatch.setattr(graphiti_module, 'extract_attributes_from_nodes', fake_extract_attributes)
-    monkeypatch.setattr(graphiti_module, 'get_default_group_id', lambda provider: GROUP_ID)
+    monkeypatch.setattr(graphiti_module, 'add_nodes_and_edges_bulk', AsyncMock())
 
     graphiti.driver._database = GROUP_ID
     monkeypatch.setattr(graphiti, 'retrieve_episodes', AsyncMock(return_value=[]))
-    monkeypatch.setattr(graphiti, '_process_episode_data', fake_process_episode_data)
 
+    # configure a local Mock tracer fully before installing it, so the instance
+    # attribute keeps its declared Tracer type while still exposing span assertions.
+    # raising=False: bare __new__-style instances have no tracer attribute at all.
     span = Mock()
     span_cm = Mock()
     span_cm.__enter__ = Mock(return_value=span)
@@ -544,7 +552,6 @@ async def _run_add_episode_wiring(monkeypatch, graphiti: Graphiti) -> dict:
         reference_time=NOW,
         group_id=GROUP_ID,
     )
-    captured['precomputed_edges'] = precomputed_edges
     return captured
 
 
@@ -552,9 +559,12 @@ async def test_add_episode_wiring_passes_candidate_filter_hook(monkeypatch):
     graphiti = _make_full_graphiti(candidate_filter_hook=RecordingFilterHook())
     captured = await _run_add_episode_wiring(monkeypatch, graphiti)
 
-    assert captured['kwargs'].get('candidate_filter_hook') is graphiti.candidate_filter_hook
     # no identity hook configured: identity kwargs stay absent even though the
     # candidate filter is forwarded
+    assert captured['kwargs'] == {
+        'identity_properties': None,
+        'candidate_filter_hook': graphiti.candidate_filter_hook,
+    }
     assert 'identity_gate_hook' not in captured['kwargs']
     assert 'identity_gate_edges' not in captured['kwargs']
 
@@ -563,6 +573,8 @@ async def test_add_episode_no_hook_uses_legacy_resolver_signature(monkeypatch):
     graphiti = _make_full_graphiti()
     captured = await _run_add_episode_wiring(monkeypatch, graphiti)
 
+    # the exact 1.0.1 resolver signature: no hook kwargs at all
+    assert captured['kwargs'] == {'identity_properties': None}
     assert 'candidate_filter_hook' not in captured['kwargs']
     assert 'identity_gate_hook' not in captured['kwargs']
     assert 'identity_gate_edges' not in captured['kwargs']
@@ -575,252 +587,52 @@ async def test_add_episode_composes_candidate_filter_with_identity_gate(monkeypa
     )
     captured = await _run_add_episode_wiring(monkeypatch, graphiti)
 
-    assert captured['kwargs'].get('candidate_filter_hook') is graphiti.candidate_filter_hook
-    assert captured['kwargs'].get('identity_gate_hook') is graphiti.identity_gate_hook
-    assert captured['kwargs'].get('identity_gate_edges') is captured['precomputed_edges']
+    assert captured['kwargs'] == {
+        'identity_properties': None,
+        'identity_gate_hook': graphiti.identity_gate_hook,
+        'candidate_filter_hook': graphiti.candidate_filter_hook,
+    }
+    # 1.0.1 serial add_episode forwards the hooks without edge evidence
+    assert 'identity_gate_edges' not in captured['kwargs']
 
 
-async def _run_add_triplet_wiring(monkeypatch, graphiti: Graphiti) -> list[dict]:
-    """Run public add_triplet with persistence stubbed; capture every resolver call in order."""
+# ---------------------------------------------------------------------------
+# Refused entry points: hooks run only in serial add_episode
+# ---------------------------------------------------------------------------
+
+
+async def test_add_triplet_refuses_candidate_filter_hook_without_side_effects():
+    graphiti = _make_full_graphiti(candidate_filter_hook=RecordingFilterHook())
     source = _make_node('Alice')
     target = _make_node('Bob')
     edge = _make_edge(source, target, 'Alice likes Bob')
-    source.name_embedding = [0.1]
-    target.name_embedding = [0.1]
-    edge.fact_embedding = [0.1]
-    captured: list[dict] = []
 
-    async def fake_resolve_nodes(clients, extracted_nodes, *args, **kwargs):
-        captured.append({'resolved_name': extracted_nodes[0].name, 'args': args, 'kwargs': kwargs})
-        return [extracted_nodes[0]], {}, []
+    with pytest.raises(ValueError) as exc_info:
+        await graphiti.add_triplet(source, edge, target)
 
-    async def fake_get_node_by_uuid(driver, node_uuid):
-        raise NodeNotFoundError(node_uuid)
-
-    async def fake_get_edge_by_uuid(driver, edge_uuid):
-        raise EdgeNotFoundError(edge_uuid)
-
-    async def fake_get_between_nodes(driver, source_uuid, target_uuid):
-        return []
-
-    async def fake_search(*args, **kwargs):
-        result = Mock()
-        result.edges = []
-        return result
-
-    async def fake_resolve_extracted_edge(*args, **kwargs):
-        return edge, [], []
-
-    async def fake_embeddings(*args, **kwargs):
-        return None
-
-    async def fake_add_bulk(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(graphiti_module.EntityNode, 'get_by_uuid', fake_get_node_by_uuid)
-    monkeypatch.setattr(graphiti_module.EntityEdge, 'get_by_uuid', fake_get_edge_by_uuid)
-    monkeypatch.setattr(graphiti_module.EntityEdge, 'get_between_nodes', fake_get_between_nodes)
-    monkeypatch.setattr(graphiti_module, 'search', fake_search)
-    monkeypatch.setattr(graphiti_module, 'resolve_extracted_edge', fake_resolve_extracted_edge)
-    monkeypatch.setattr(graphiti_module, 'create_entity_edge_embeddings', fake_embeddings)
-    monkeypatch.setattr(graphiti_module, 'create_entity_node_embeddings', fake_embeddings)
-    monkeypatch.setattr(graphiti_module, 'add_nodes_and_edges_bulk', fake_add_bulk)
-    monkeypatch.setattr(graphiti_module, 'resolve_extracted_nodes', fake_resolve_nodes)
-
-    await graphiti.add_triplet(source, edge, target)
-    return captured
+    message = str(exc_info.value)
+    assert 'add_triplet' in message
+    assert 'candidate_filter_hook' in message
+    _assert_no_side_effects(graphiti)
 
 
-async def test_add_triplet_wiring_passes_candidate_filter_hook(monkeypatch):
+async def test_add_episode_bulk_refuses_candidate_filter_hook_without_side_effects():
     graphiti = _make_full_graphiti(candidate_filter_hook=RecordingFilterHook())
-    captured = await _run_add_triplet_wiring(monkeypatch, graphiti)
-
-    assert [call['resolved_name'] for call in captured] == ['Alice', 'Bob']
-    for call in captured:
-        assert call['args'] == ()
-        assert call['kwargs'].get('candidate_filter_hook') is graphiti.candidate_filter_hook
-        assert 'identity_gate_hook' not in call['kwargs']
-        assert 'identity_gate_edges' not in call['kwargs']
-
-
-async def test_add_triplet_no_hook_uses_legacy_resolver_signature(monkeypatch):
-    graphiti = _make_full_graphiti()
-    captured = await _run_add_triplet_wiring(monkeypatch, graphiti)
-
-    for call in captured:
-        assert call['args'] == ()
-        assert 'candidate_filter_hook' not in call['kwargs']
-        assert 'identity_gate_hook' not in call['kwargs']
-
-
-async def _run_bulk_dedupe_wiring(monkeypatch, graphiti: Graphiti) -> dict:
-    """Run _extract_and_dedupe_nodes_bulk with extraction/dedupe stubbed; capture kwargs."""
-    episode = _make_episode()
-    nodes = [_make_node('Alice')]
-    edges = [_make_edge(nodes[0], _make_node('Bob'), 'Alice likes Bob')]
-    captured: dict = {}
-
-    async def fake_extract_bulk(*args, **kwargs):
-        return [nodes], [edges]
-
-    async def fake_dedupe_bulk(clients, extracted_nodes, episode_context, entity_types, **kwargs):
-        captured['kwargs'] = kwargs
-        return {episode.uuid: nodes}, {}
-
-    monkeypatch.setattr(graphiti_module, 'extract_nodes_and_edges_bulk', fake_extract_bulk)
-    monkeypatch.setattr(graphiti_module, 'dedupe_nodes_bulk', fake_dedupe_bulk)
-
-    (
-        _nodes_by_episode,
-        _uuid_map,
-        extracted_edges_bulk,
-    ) = await graphiti._extract_and_dedupe_nodes_bulk(
-        [(episode, [])],
-        {('Entity', 'Entity'): []},
-        None,
-        None,
-        None,
-    )
-    captured['extracted_edges_bulk'] = extracted_edges_bulk
-    captured['episode_edges'] = edges
-    return captured
-
-
-async def test_extract_and_dedupe_nodes_bulk_wiring(monkeypatch):
-    graphiti = _make_full_graphiti(candidate_filter_hook=RecordingFilterHook())
-    captured = await _run_bulk_dedupe_wiring(monkeypatch, graphiti)
-
-    assert captured['kwargs'].get('candidate_filter_hook') is graphiti.candidate_filter_hook
-    assert 'identity_gate_hook' not in captured['kwargs']
-    assert 'extracted_edges' not in captured['kwargs']
-
-
-async def test_extract_and_dedupe_nodes_bulk_no_hook_uses_legacy_signature(monkeypatch):
-    graphiti = _make_full_graphiti()
-    captured = await _run_bulk_dedupe_wiring(monkeypatch, graphiti)
-
-    assert 'candidate_filter_hook' not in captured['kwargs']
-    assert 'identity_gate_hook' not in captured['kwargs']
-    assert 'extracted_edges' not in captured['kwargs']
-
-
-async def test_extract_and_dedupe_nodes_bulk_composes_both_hooks(monkeypatch):
-    graphiti = _make_full_graphiti(
-        candidate_filter_hook=RecordingFilterHook(),
-        identity_gate_hook=RecordingIdentityGate(),
-    )
-    captured = await _run_bulk_dedupe_wiring(monkeypatch, graphiti)
-
-    assert captured['kwargs'].get('candidate_filter_hook') is graphiti.candidate_filter_hook
-    assert captured['kwargs'].get('identity_gate_hook') is graphiti.identity_gate_hook
-    assert captured['kwargs'].get('extracted_edges') is captured['extracted_edges_bulk']
-
-
-async def _run_bulk_resolve_wiring(monkeypatch, graphiti: Graphiti) -> list[dict]:
-    """Run _resolve_nodes_and_edges_bulk with resolution stubbed; capture resolver kwargs."""
-    episode = _make_episode()
-    nodes = [_make_node('Alice')]
-    edges = [_make_edge(nodes[0], _make_node('Bob'), 'Alice likes Bob')]
-    captured: list[dict] = []
-
-    async def fake_resolve_nodes(
-        clients, extracted_nodes, ep, previous_episodes, entity_types, **kwargs
-    ):
-        captured.append(kwargs)
-        return extracted_nodes, {}, []
-
-    async def fake_extract_attributes(clients, nodes, ep, previous_episodes, entity_types):
-        return nodes
-
-    async def fake_resolve_edges(clients, edges, ep, nodes, edge_types, edge_type_map):
-        return edges, [], list(edges)
-
-    monkeypatch.setattr(graphiti_module, 'resolve_extracted_nodes', fake_resolve_nodes)
-    monkeypatch.setattr(graphiti_module, 'extract_attributes_from_nodes', fake_extract_attributes)
-    monkeypatch.setattr(graphiti_module, 'resolve_extracted_edges', fake_resolve_edges)
-
-    await graphiti._resolve_nodes_and_edges_bulk(
-        {episode.uuid: nodes},
-        {episode.uuid: edges},
-        [(episode, [])],
-        None,
-        None,
-        {('Entity', 'Entity'): []},
-        [episode],
-    )
-    return captured
-
-
-async def test_resolve_nodes_and_edges_bulk_wiring(monkeypatch):
-    graphiti = _make_full_graphiti(candidate_filter_hook=RecordingFilterHook())
-    captured = await _run_bulk_resolve_wiring(monkeypatch, graphiti)
-
-    assert len(captured) == 1
-    assert captured[0].get('candidate_filter_hook') is graphiti.candidate_filter_hook
-    assert 'identity_gate_hook' not in captured[0]
-
-
-async def test_resolve_nodes_and_edges_bulk_no_hook_uses_legacy_signature(monkeypatch):
-    graphiti = _make_full_graphiti()
-    captured = await _run_bulk_resolve_wiring(monkeypatch, graphiti)
-
-    assert 'candidate_filter_hook' not in captured[0]
-    assert 'identity_gate_hook' not in captured[0]
-    assert 'identity_gate_edges' not in captured[0]
-
-
-async def test_resolve_nodes_and_edges_bulk_composes_both_hooks(monkeypatch):
-    graphiti = _make_full_graphiti(
-        candidate_filter_hook=RecordingFilterHook(),
-        identity_gate_hook=RecordingIdentityGate(),
-    )
-    captured = await _run_bulk_resolve_wiring(monkeypatch, graphiti)
-
-    assert captured[0].get('candidate_filter_hook') is graphiti.candidate_filter_hook
-    assert captured[0].get('identity_gate_hook') is graphiti.identity_gate_hook
-    assert 'identity_gate_edges' in captured[0]
-
-
-# ---------------------------------------------------------------------------
-# dedupe_nodes_bulk pass-through
-# ---------------------------------------------------------------------------
-
-
-async def test_dedupe_nodes_bulk_passes_through_candidate_filter_hook(monkeypatch):
-    episode = _make_episode()
-    nodes = [_make_node('Alice')]
-    captured: list[dict] = []
-
-    async def fake_resolve(clients, extracted_nodes, ep, previous_episodes, entity_types, **kwargs):
-        captured.append(kwargs)
-        return extracted_nodes, {}, []
-
-    monkeypatch.setattr(bulk_utils, 'resolve_extracted_nodes', fake_resolve)
-
-    hook = RecordingFilterHook()
-    await dedupe_nodes_bulk(
-        _make_clients()[0], [nodes], [(episode, [])], candidate_filter_hook=hook
+    raw_episode = RawEpisode(
+        name='test_episode',
+        content='Alice likes Bob',
+        source_description='test',
+        source=EpisodeType.message,
+        reference_time=NOW,
     )
 
-    assert captured[0].get('candidate_filter_hook') is hook
+    with pytest.raises(ValueError) as exc_info:
+        await graphiti.add_episode_bulk([raw_episode], group_id=GROUP_ID)
 
-
-async def test_dedupe_nodes_bulk_no_hook_uses_legacy_resolver_signature(monkeypatch):
-    episode = _make_episode()
-    nodes = [_make_node('Alice')]
-    captured: list[dict] = []
-
-    async def fake_resolve(clients, extracted_nodes, ep, previous_episodes, entity_types, **kwargs):
-        captured.append(kwargs)
-        return extracted_nodes, {}, []
-
-    monkeypatch.setattr(bulk_utils, 'resolve_extracted_nodes', fake_resolve)
-
-    await dedupe_nodes_bulk(_make_clients()[0], [nodes], [(episode, [])])
-
-    assert 'candidate_filter_hook' not in captured[0]
-    assert 'identity_gate_hook' not in captured[0]
-    assert 'identity_gate_edges' not in captured[0]
+    message = str(exc_info.value)
+    assert 'add_episode_bulk' in message
+    assert 'candidate_filter_hook' in message
+    _assert_no_side_effects(graphiti)
 
 
 # ---------------------------------------------------------------------------

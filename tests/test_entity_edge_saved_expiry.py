@@ -4,7 +4,7 @@ No database: results are faked with the shapes the drivers return.
 """
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -20,10 +20,10 @@ from graphiti_core.models.edges.edge_db_queries import (
     get_entity_edge_save_query,
 )
 
-T0 = datetime(2024, 3, 1, tzinfo=timezone.utc)
-T1 = datetime(2024, 3, 28, tzinfo=timezone.utc)
-T2 = datetime(2024, 4, 9, tzinfo=timezone.utc)
-E = datetime(2024, 4, 5, tzinfo=timezone.utc)
+T0 = datetime(2024, 3, 1, tzinfo=UTC)
+T1 = datetime(2024, 3, 28, tzinfo=UTC)
+T2 = datetime(2024, 4, 9, tzinfo=UTC)
+E = datetime(2024, 4, 5, tzinfo=UTC)
 
 
 def _edge(uuid: str = 'e1', **kw) -> EntityEdge:
@@ -134,8 +134,8 @@ def test_record_missing_a_key_changes_nothing(missing) -> None:
 
 
 def test_neo4j_datetime_values_are_converted() -> None:
-    nd_e = Neo4jDateTime(2024, 4, 5, 0, 0, 0, tzinfo=timezone.utc)
-    nd_t = Neo4jDateTime(2024, 3, 28, 0, 0, 0, tzinfo=timezone.utc)
+    nd_e = Neo4jDateTime(2024, 4, 5, 0, 0, 0, tzinfo=UTC)
+    nd_t = Neo4jDateTime(2024, 3, 28, 0, 0, 0, tzinfo=UTC)
     edge = _edge()
     apply_saved_expiry([edge], [_rec(expired_at=nd_e, invalid_at=nd_t)])
     assert isinstance(edge.expired_at, datetime) and isinstance(edge.invalid_at, datetime)

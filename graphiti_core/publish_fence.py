@@ -27,16 +27,19 @@ from typing import Any, Protocol, runtime_checkable
 class PublishFence(Protocol):
     """Run checks and statements before and after the graph writes.
 
-    Exceptions propagate. Neo4j rolls back its managed transaction and may retry
-    transient failures, so both hooks must be idempotent. Native FalkorDB sessions
-    issue separate commands. A before-write veto prevents the graph writes, but
-    an after-write failure cannot undo earlier commands. Callers needing atomic
-    publication must provide their own coordination and recovery on that path.
+    Exceptions propagate out of ``execute_write``. Neo4j rolls back its managed transaction
+    and may run the transaction function again after a transient error, so both hooks must
+    be idempotent and run again each time. ``FalkorDriver.execute_write`` has no rollback: it
+    calls the function with a session that issues separate commands. There a ``before_write``
+    exception means nothing is written, but an ``after_write`` exception does not undo the
+    writes. Callers needing atomic publication must provide their own coordination and
+    recovery on that path.
 
     - ``before_write``: runs after embeddings are generated and before the first save.
       ``previous_episode_uuids`` are the episodes the call actually retrieved as context.
-    - ``after_write``: runs after the last save. ``entity_node_uuids`` and
-      ``entity_edge_uuids`` identify the requested writes, including any skipped stale rows.
+    - ``after_write``: runs after the last save and after the saved records are applied to
+      the caller's edges, on every provider. ``entity_node_uuids`` and ``entity_edge_uuids``
+      identify the requested writes, including any skipped stale rows.
     """
 
     async def before_write(

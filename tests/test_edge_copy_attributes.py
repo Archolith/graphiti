@@ -5,27 +5,24 @@ attributes untouched; a paraphrased mention of the same stored edge recomputes (
 them. Reconciliation must give every copy the recomputed attributes, in either order.
 """
 
-from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 from pydantic import BaseModel
 
-import graphiti_core.graphiti as graphiti_module
 import graphiti_core.utils.maintenance.edge_operations as edge_ops
-from graphiti_core.edges import EntityEdge
-from graphiti_core.graphiti import Graphiti
+from graphiti_core.edges import EntityEdge, reconcile_edge_copies
+from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
+from graphiti_core.prompts import default_chat_prompt_library
 from graphiti_core.search.search_config import SearchResults
-from graphiti_core.utils.maintenance.edge_operations import (
-    reconcile_edge_copies,
-    resolve_extracted_edges,
-)
+from graphiti_core.utils.maintenance.edge_operations import resolve_extracted_edges
+from tests.llm_runtime_helpers import make_clients_for
 
 GROUP_ID = 'reconcile_attributes_group'
-FIXED_NOW = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
+FIXED_NOW = datetime(2026, 10, 8, 12, 0, tzinfo=UTC)
 STORED_UUID = 'stored-rating'
 STORED_FACT = 'Alice rated the Rome hotel'
 PARAPHRASE = 'Alice gave the hotel in Rome a rating'
@@ -74,8 +71,19 @@ def _schema(with_schema: bool) -> tuple[dict[str, type[BaseModel]], dict]:
     return {'RATED': Rating}, {('Entity', 'Entity'): ['RATED']}
 
 
+def _clients(llm) -> GraphitiClients:
+    return make_clients_for(
+        llm,
+        library=default_chat_prompt_library,
+        driver=MagicMock(),
+        embedder=MagicMock(),
+        cross_encoder=MagicMock(),
+        tracer=MagicMock(),
+    )
+
+
 def _patch(monkeypatch, *, fake_search=None, contradicting_fact=None):
-    """Patch resolution; returns the list of dedupe (non-attribute) prompts the LLM answered.
+    """Patch resolution; returns the clients and the dedupe (non-attribute) prompts answered.
 
     Every search returns a fresh copy of the stored edge unless ``fake_search`` is given. A
     mention is answered as a duplicate of the stored edge (index 0), or, when its fact is
@@ -86,7 +94,7 @@ def _patch(monkeypatch, *, fake_search=None, contradicting_fact=None):
     async def immediate_gather(*aws, max_coroutines=None):
         return [await aw for aw in aws]
 
-    async def fresh_search(clients, query, group_ids, config, search_filter, query_vector=None):
+    async def fresh_search(clients, query, *, group_ids, config, search_filter, query_vector=None):
         return SearchResults(edges=[_stored()])
 
     async def generate_response(messages, **kwargs):
@@ -103,12 +111,8 @@ def _patch(monkeypatch, *, fake_search=None, contradicting_fact=None):
     monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
     monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
     monkeypatch.setattr(edge_ops, '_extract_edge_timestamps', AsyncMock(return_value=None))
-    monkeypatch.setattr(EntityEdge, 'get_between_nodes', AsyncMock(return_value=[]))
     monkeypatch.setattr(edge_ops, 'search', fake_search or fresh_search)
-    clients = SimpleNamespace(
-        driver=MagicMock(), llm_client=llm, embedder=MagicMock(), cross_encoder=MagicMock()
-    )
-    return clients, dedupe_prompts
+    return _clients(llm), dedupe_prompts
 
 
 NODES = [
@@ -122,13 +126,15 @@ async def _resolve(monkeypatch, mentions, *, with_schema, stored_factory=None):
     fake_search = None
     if stored_factory is not None:
 
-        async def fake_search(clients, query, group_ids, config, search_filter, query_vector=None):
+        async def fake_search(
+            clients, query, *, group_ids, config, search_filter, query_vector=None
+        ):
             return SearchResults(edges=[stored_factory()])
 
     clients, _ = _patch(monkeypatch, fake_search=fake_search)
     edge_types, edge_type_map = _schema(with_schema)
     resolved, invalidated, _ = await resolve_extracted_edges(
-        clients,  # type: ignore[arg-type]
+        clients,
         mentions,
         _episode(1),
         NODES,
@@ -185,7 +191,7 @@ async def test_the_exact_mention_takes_the_fast_path(monkeypatch):
     edge_types, edge_type_map = _schema(True)
 
     await resolve_extracted_edges(
-        clients,  # type: ignore[arg-type]
+        clients,
         _mentions(exact_first=True),
         _episode(1),
         NODES,
@@ -202,10 +208,10 @@ async def test_a_stale_mark_on_an_invalidation_candidate_is_ignored(monkeypatch,
     candidate of a newer contradicting mention. Its stale attributes must not win."""
     newer = 'Alice now rates the Rome hotel differently'
 
-    async def fake_search(clients, query, group_ids, config, search_filter, query_vector=None):
+    async def fake_search(clients, query, *, group_ids, config, search_filter, query_vector=None):
         if query != newer:
             return SearchResults(edges=[_stored()])
-        if search_filter.edge_uuids is not None:
+        if search_filter.edge_source_node_uuids is not None:
             return SearchResults(edges=[])  # no duplicate candidates for the newer mention
         return SearchResults(edges=[_stored(mark=True)])
 
@@ -217,7 +223,7 @@ async def test_a_stale_mark_on_an_invalidation_candidate_is_ignored(monkeypatch,
     mentions = [paraphrase, contradicting] if paraphrase_first else [contradicting, paraphrase]
 
     resolved, invalidated, _ = await resolve_extracted_edges(
-        clients,  # type: ignore[arg-type]
+        clients,
         mentions,
         _episode(1),
         NODES,
@@ -232,46 +238,6 @@ async def test_a_stale_mark_on_an_invalidation_candidate_is_ignored(monkeypatch,
         {'rating': 2},
         {'rating': 2},
     ]
-
-
-@pytest.mark.parametrize('paraphrase_first', [True, False])
-async def test_bulk_episodes_keep_the_recomputed_attributes(monkeypatch, paraphrase_first):
-    """add_episode_bulk: one episode paraphrases the stored edge, another states it exactly.
-    Real per-episode resolution, then the cross-episode reconcile, in both episode orders."""
-    clients, _ = _patch(monkeypatch)
-    monkeypatch.setattr(
-        graphiti_module, 'resolve_extracted_nodes', AsyncMock(return_value=([], {}))
-    )
-    monkeypatch.setattr(
-        graphiti_module, 'extract_attributes_from_nodes', AsyncMock(return_value=NODES)
-    )
-    episodes = [_episode(1), _episode(2)]
-    first, second = _edge(PARAPHRASE), _edge(STORED_FACT)
-    if not paraphrase_first:
-        first, second = second, first
-    edge_types, edge_type_map = _schema(True)
-
-    graphiti = object.__new__(Graphiti)
-    graphiti.clients = clients  # type: ignore[assignment]
-    graphiti.edge_expiry_hook = None
-    graphiti.identity_gate_hook = None
-    graphiti.candidate_filter_hook = None
-    graphiti.node_pre_resolution_hook = None
-
-    _, resolved, invalidated, _ = await graphiti._resolve_nodes_and_edges_bulk(
-        {episode.uuid: [] for episode in episodes},
-        {'episode_1': [first], 'episode_2': [second]},
-        [(episode, []) for episode in episodes],
-        None,
-        edge_types,
-        edge_type_map,
-        episodes,
-    )
-
-    copies = [edge for edge in resolved + invalidated if edge.uuid == STORED_UUID]
-    assert len(copies) == 2
-    assert [edge.attributes for edge in copies] == [{'rating': 2}, {'rating': 2}]
-    assert all(edge.episodes == ['episode_0', 'episode_1', 'episode_2'] for edge in copies)
 
 
 def test_without_a_recomputed_copy_attributes_are_untouched():

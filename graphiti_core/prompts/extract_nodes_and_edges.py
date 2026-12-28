@@ -15,11 +15,11 @@ limitations under the License.
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, Protocol, TypedDict
+from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
-from .models import ChatPrompt, Message, PromptFunction, PromptVersion
+from .models import ChatPrompt, Message
 from .prompt_helpers import to_prompt_json
 
 
@@ -83,9 +83,10 @@ class CombinedExtraction(BaseModel):
         Malformed entity rows are dropped; surviving rows keep only a stripped
         canonical-or-alias name and an integer-coerced ``entity_type_id``.
         Malformed edge rows are dropped; surviving rows keep their required
-        strings exactly and a filtered ``episode_indices`` list. Missing or
-        non-list arrays sanitize to ``[]`` here, while the outward JSON schema
-        still marks both arrays as required.
+        strings exactly and a filtered ``episode_indices`` list. One unusable
+        row never loses the other facts of the episode. A missing, null or
+        non-list ``extracted_entities`` or ``edges`` is left as it is, so
+        validation raises: a malformed reply is an error, never an empty result.
         """
         if not isinstance(data, dict):
             return data
@@ -117,7 +118,7 @@ class CombinedExtraction(BaseModel):
                 except (TypeError, ValueError):
                     entity_type_id = -1
                 entities.append({'name': name, 'entity_type_id': entity_type_id})
-        data['extracted_entities'] = entities
+            data['extracted_entities'] = entities
 
         raw_edges = data.get('edges')
         edges: list[dict[str, Any]] = []
@@ -146,17 +147,9 @@ class CombinedExtraction(BaseModel):
                 else:
                     normalized['episode_indices'] = [0]
                 edges.append(normalized)
-        data['edges'] = edges
+            data['edges'] = edges
 
         return data
-
-
-class Prompt(Protocol):
-    extract_message: PromptVersion
-
-
-class Versions(TypedDict):
-    extract_message: PromptFunction
 
 
 def _build_edge_types_section(
@@ -200,7 +193,7 @@ CUSTOM INSTRUCTION RULES:
 _SYSTEM_PROMPT = 'You build the long-term memory of an AI agent. From each conversation you extract the entities and the relationship facts that the agent will need later to answer questions, personalize responses, and continue work. The original conversation will not be available later: only your entities and facts will remain, so each fact must stand alone.'
 
 
-_C2_INSTRUCTION_TEXT = """# Goal
+_COMBINED_EXTRACTION_INSTRUCTIONS = """# Goal
 Turn CURRENT MESSAGES into a knowledge graph: a list of entities and a list of facts (edges) between them. A good result lets an agent answer "who said, did, wants, owns, plans, feels, recommends, or knows what" without the source text.
 
 # What good output looks like
@@ -231,7 +224,7 @@ Return only the JSON object: {"extracted_entities":[{"name":"...","entity_type_i
 
 def _build_extract_static_prompt(context: dict[str, Any]) -> str:
     """Instruction text and type catalogs: static for a deployment, so cacheable."""
-    return f"""{_C2_INSTRUCTION_TEXT}
+    return f"""{_COMBINED_EXTRACTION_INSTRUCTIONS}
 
 <ENTITY TYPES>
 {context['entity_types']}
@@ -259,12 +252,10 @@ def _build_extract_user_prompt(context: dict[str, Any]) -> str:
 
 
 def extract_message(context: dict[str, Any]) -> list[Message]:
-    # Archolith fork: GPT-5.6+ models only reuse cached prefixes at message boundaries. Keep
-    # everything that is static for a deployment (instructions, entity/edge type catalogs) in
-    # the system message, and leave only per-call content (custom instructions, previous and
-    # current messages) in the user message so the system prefix hits the prompt cache. The
-    # text is upstream's byte for byte: system == persona + a blank line + static part, and
-    # static part + user == upstream's single user message.
+    # GPT-5.6+ models only reuse cached prefixes at message boundaries. Everything static for a
+    # deployment (instructions, type catalogs) goes in the system message; only per-call content
+    # stays in the user message. The text is upstream's byte for byte: system == persona + a
+    # blank line + static part, and static part + user == upstream's single user message.
     return [
         Message(
             role='system',
@@ -272,11 +263,6 @@ def extract_message(context: dict[str, Any]) -> list[Message]:
         ),
         Message(role='user', content=_build_extract_per_call_prompt(context)),
     ]
-
-
-versions: Versions = {
-    'extract_message': extract_message,
-}
 
 
 class ExtractNodesAndEdgesPrompts(ABC):

@@ -28,11 +28,10 @@ of a single ``add_episode`` call — there is no module-global state, no
 ``ContextVar``, and therefore no cross-request leakage or reset ordering to
 reason about.
 
-Note on the default route: the fork routes ordinary single-episode extraction
-through the combined extractor by default. This is a deliberate divergence from
-upstream v0.29.3 (which always uses the separate two-call path); it is the
-fork-native behavior this module exists to support, not an upstream-compatible
-default.
+With no hook installed, Graphiti behaves exactly like upstream 1.0.1 and makes
+two calls per episode: ``extract_nodes`` then ``extract_edges``.
+``default_extraction_route`` is used only when a hook is installed and returns
+``None``.
 """
 
 from dataclasses import dataclass
@@ -101,19 +100,28 @@ class SingleEpisodeExtractionResult:
 class SingleEpisodeExtractionHook(Protocol):
     """Protocol for callers that want to influence single-episode extraction.
 
-    The hook is invoked once per ``add_episode`` call, before extraction.
-    Return values are interpreted as follows:
+    The hook runs only in serial ``add_episode`` and is invoked once per call,
+    before extraction. It is refused in ``add_episode_bulk``, in
+    ``add_triplet``, and in concurrent ingestion. Return values are interpreted
+    as follows:
 
-    - ``None``: use Graphiti's default route selection.
+    - ``None``: use ``default_extraction_route(edge_types)``, which selects the
+      combined route, or the separate route when custom edge types are given.
     - :class:`ExtractionRoute`: force that built-in route; Graphiti performs
       the extraction itself.
-    - :class:`SingleEpisodeExtractionResult`: the hook performed the extraction;
-      Graphiti skips its own extraction and resolves/persists the supplied
-      nodes and edges.
+    - :class:`SingleEpisodeExtractionResult`: Graphiti makes no extraction call
+      at all; a result with ``edges=[]`` counts as already extracted, so no
+      ``extract_edges`` call is made.
 
-    Any other return value raises ``TypeError``. Exceptions raised by the hook
-    propagate unchanged and abort the ``add_episode`` call; because routing
-    state lives only in per-call arguments, there is nothing to reset.
+    Any other return value raises ``TypeError``. Hook errors and cancellation
+    propagate unchanged, and nothing is saved in either case.
+
+    ``classify_entity_subtypes`` runs after both built-in routes, but NOT on a
+    hook-supplied result, which is complete by contract.
+
+    Edges from the combined route or from a hook are passed to resolution and to
+    the ``identity_gate_hook`` / ``node_pre_resolution_hook`` as their edge
+    evidence; on the separate route those are ``None``.
     """
 
     async def extract_single_episode(
@@ -126,15 +134,10 @@ def default_extraction_route(
 ) -> ExtractionRoute:
     """Select the built-in route for a single episode.
 
-    Combined extraction is used for ordinary schemas. Episodes with custom edge
-    schemas (``edge_types`` non-empty) take the SEPARATE route as a deliberate
-    compatibility boundary: this phase keeps custom-schema behavior identical to
-    the pre-C1g upstream/Menhir-installer path (``extract_nodes`` ->
-    ``extract_edges`` -> resolution). It is NOT because attribute handling is
-    missing on the combined route — combined edges also flow through
-    ``resolve_extracted_edges``, which performs the downstream typed-attribute
-    work; the fallback simply avoids changing custom-schema behavior in this
-    phase.
+    This applies only when an installed hook returns ``None``. Ordinary schemas
+    take the combined route. Episodes with custom edge types (``edge_types``
+    non-empty) take the separate route instead, so custom-schema behavior is
+    unchanged: ``extract_nodes``, then ``extract_edges``, then resolution.
     """
     if edge_types:
         return ExtractionRoute.SEPARATE

@@ -18,6 +18,7 @@ import logging
 
 from graphiti_core.driver.driver import GraphProvider
 from graphiti_core.driver.operations.entity_edge_ops import EntityEdgeOperations
+from graphiti_core.driver.operations.query_runner import _run
 from graphiti_core.driver.query_executor import QueryExecutor, Transaction
 from graphiti_core.driver.record_parsers import entity_edge_from_record
 from graphiti_core.edges import EntityEdge, entity_edge_save_row
@@ -41,10 +42,7 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
         edge_data = entity_edge_save_row(edge, source_key='source_uuid', target_key='target_uuid')
 
         query = get_entity_edge_save_query(GraphProvider.NEPTUNE)
-        if tx is not None:
-            await tx.run(query, edge_data=edge_data)
-        else:
-            await executor.execute_query(query, edge_data=edge_data)
+        await _run(executor, tx, query, edge_data=edge_data)
 
         logger.debug(f'Saved Edge to Graph: {edge.uuid}')
 
@@ -53,20 +51,11 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
         executor: QueryExecutor,
         edges: list[EntityEdge],
         tx: Transaction | None = None,
-        batch_size: int = 100,
     ) -> None:
-        # Imported here: the maintenance package imports the drivers.
-        from graphiti_core.utils.maintenance.edge_operations import reconcile_edge_copies
-
-        # Archolith fork: copies of one edge in a batch get one merged state (menhir#262).
-        reconcile_edge_copies(edges, [])
         prepared = [entity_edge_save_row(edge) for edge in edges]
 
         query = get_entity_edge_save_bulk_query(GraphProvider.NEPTUNE)
-        if tx is not None:
-            await tx.run(query, entity_edges=prepared)
-        else:
-            await executor.execute_query(query, entity_edges=prepared)
+        await _run(executor, tx, query, entity_edges=prepared)
 
     async def delete(
         self,
@@ -75,13 +64,10 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
         tx: Transaction | None = None,
     ) -> None:
         query = """
-            MATCH (n)-[e:MENTIONS|RELATES_TO|HAS_MEMBER {uuid: $uuid}]->(m)
+            MATCH (n)-[e:MENTIONS|RELATES_TO|HAS_MEMBER {uuid: $uuid, group_id: $group_id}]->(m)
             DELETE e
         """
-        if tx is not None:
-            await tx.run(query, uuid=edge.uuid)
-        else:
-            await executor.execute_query(query, uuid=edge.uuid)
+        await _run(executor, tx, query, uuid=edge.uuid, group_id=edge.group_id)
 
         logger.debug(f'Deleted Edge: {edge.uuid}')
 
@@ -89,29 +75,44 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         uuids: list[str],
+        group_id: str,
         tx: Transaction | None = None,
     ) -> None:
         query = """
             MATCH (n)-[e:MENTIONS|RELATES_TO|HAS_MEMBER]->(m)
-            WHERE e.uuid IN $uuids
+            WHERE e.uuid IN $uuids AND e.group_id = $group_id
             DELETE e
         """
-        if tx is not None:
-            await tx.run(query, uuids=uuids)
-        else:
-            await executor.execute_query(query, uuids=uuids)
+        await _run(executor, tx, query, uuids=uuids, group_id=group_id)
+
+    async def delete_by_group_id(
+        self,
+        executor: QueryExecutor,
+        group_id: str,
+        tx: Transaction | None = None,
+        batch_size: int = 100,  # noqa: ARG002
+    ) -> None:
+        query = """
+            MATCH ()-[r:RELATES_TO]->()
+            WHERE r.group_id = $group_id
+            DELETE r
+        """
+        await _run(executor, tx, query, group_id=group_id)
 
     async def get_by_uuid(
         self,
         executor: QueryExecutor,
         uuid: str,
+        group_id: str,
     ) -> EntityEdge:
         query = """
-            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid}]->(m:Entity)
+            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid, group_id: $group_id}]->(m:Entity)
             RETURN
-            """ + get_entity_edge_return_query(GraphProvider.NEPTUNE)
-        records, _, _ = await executor.execute_query(query, uuid=uuid)
+            """
+        query += get_entity_edge_return_query(GraphProvider.NEPTUNE)
+        records, _, _ = await executor.execute_query(query, uuid=uuid, group_id=group_id)
         edges = [entity_edge_from_record(r) for r in records]
+        edges = [edge for edge in edges if edge.group_id == group_id]
         if len(edges) == 0:
             raise EdgeNotFoundError(uuid)
         return edges[0]
@@ -120,16 +121,20 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         uuids: list[str],
+        group_id: str,
     ) -> list[EntityEdge]:
         if not uuids:
             return []
         query = """
             MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity)
-            WHERE e.uuid IN $uuids
+            WHERE e.uuid IN $uuids AND e.group_id = $group_id
             RETURN
-            """ + get_entity_edge_return_query(GraphProvider.NEPTUNE)
-        records, _, _ = await executor.execute_query(query, uuids=uuids)
-        return [entity_edge_from_record(r) for r in records]
+            """
+        query += get_entity_edge_return_query(GraphProvider.NEPTUNE)
+        records, _, _ = await executor.execute_query(query, uuids=uuids, group_id=group_id)
+        edges = [entity_edge_from_record(r) for r in records]
+        edges = [edge for edge in edges if edge.group_id == group_id]
+        return edges
 
     async def get_by_group_ids(
         self,
@@ -137,9 +142,17 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
         group_ids: list[str],
         limit: int | None = None,
         uuid_cursor: str | None = None,
+        with_embeddings: bool = False,
     ) -> list[EntityEdge]:
         cursor_clause = 'AND e.uuid < $uuid' if uuid_cursor else ''
         limit_clause = 'LIMIT $limit' if limit is not None else ''
+        with_embeddings_clause = (
+            """,
+                e.fact_embedding AS fact_embedding
+                """
+            if with_embeddings
+            else ''
+        )
         query = (
             """
             MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity)
@@ -150,6 +163,7 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
             RETURN
             """
             + get_entity_edge_return_query(GraphProvider.NEPTUNE)
+            + with_embeddings_clause
             + """
             ORDER BY e.uuid DESC
             """
@@ -161,6 +175,11 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
             uuid=uuid_cursor,
             limit=limit,
         )
+        if with_embeddings:
+            for record in records:
+                embedding = record.get('fact_embedding')
+                if isinstance(embedding, str):
+                    record['fact_embedding'] = list(map(float, embedding.split(',')))
         return [entity_edge_from_record(r) for r in records]
 
     async def get_between_nodes(
@@ -168,15 +187,18 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
         executor: QueryExecutor,
         source_node_uuid: str,
         target_node_uuid: str,
+        group_id: str,
     ) -> list[EntityEdge]:
         query = """
             MATCH (n:Entity {uuid: $source_node_uuid})-[e:RELATES_TO]->(m:Entity {uuid: $target_node_uuid})
+            WHERE e.group_id = $group_id
             RETURN
             """ + get_entity_edge_return_query(GraphProvider.NEPTUNE)
         records, _, _ = await executor.execute_query(
             query,
             source_node_uuid=source_node_uuid,
             target_node_uuid=target_node_uuid,
+            group_id=group_id,
         )
         return [entity_edge_from_record(r) for r in records]
 
@@ -184,24 +206,27 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         node_uuid: str,
+        group_id: str,
     ) -> list[EntityEdge]:
         query = """
             MATCH (n:Entity {uuid: $node_uuid})-[e:RELATES_TO]-(m:Entity)
+            WHERE e.group_id = $group_id
             RETURN
             """ + get_entity_edge_return_query(GraphProvider.NEPTUNE)
-        records, _, _ = await executor.execute_query(query, node_uuid=node_uuid)
+        records, _, _ = await executor.execute_query(query, node_uuid=node_uuid, group_id=group_id)
         return [entity_edge_from_record(r) for r in records]
 
     async def load_embeddings(
         self,
         executor: QueryExecutor,
         edge: EntityEdge,
+        group_id: str,
     ) -> None:
         query = """
-            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid}]->(m:Entity)
+            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid, group_id: $group_id}]->(m:Entity)
             RETURN [x IN split(e.fact_embedding, ",") | toFloat(x)] AS fact_embedding
         """
-        records, _, _ = await executor.execute_query(query, uuid=edge.uuid)
+        records, _, _ = await executor.execute_query(query, uuid=edge.uuid, group_id=group_id)
         if len(records) == 0:
             raise EdgeNotFoundError(edge.uuid)
         edge.fact_embedding = records[0]['fact_embedding']
@@ -210,15 +235,15 @@ class NeptuneEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         edges: list[EntityEdge],
-        batch_size: int = 100,
+        group_id: str,
     ) -> None:
         uuids = [e.uuid for e in edges]
         query = """
             MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity)
-            WHERE e.uuid IN $edge_uuids
+            WHERE e.uuid IN $edge_uuids AND e.group_id = $group_id
             RETURN DISTINCT e.uuid AS uuid, [x IN split(e.fact_embedding, ",") | toFloat(x)] AS fact_embedding
         """
-        records, _, _ = await executor.execute_query(query, edge_uuids=uuids)
+        records, _, _ = await executor.execute_query(query, edge_uuids=uuids, group_id=group_id)
         embedding_map = {r['uuid']: r['fact_embedding'] for r in records}
         for edge in edges:
             if edge.uuid in embedding_map:

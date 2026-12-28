@@ -31,9 +31,12 @@ from unittest.mock import Mock
 
 import pytest
 
+import graphiti_core.graphiti as graphiti_module
 from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.driver.driver import GraphDriver, GraphProvider
+from graphiti_core.driver.neptune_driver import NeptuneDriver
 from graphiti_core.embedder.client import EmbedderClient
+from graphiti_core.errors import GroupIdValidationError
 from graphiti_core.extraction_routing import ExtractionRoute
 from graphiti_core.graphiti import Graphiti
 from graphiti_core.graphiti_types import GraphitiClients
@@ -41,58 +44,10 @@ from graphiti_core.llm_client import LLMClient
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 from graphiti_core.tracer import Tracer
 from graphiti_core.utils.datetime_utils import utc_now
+from tests.graphiti_test_helpers import make_bare_graphiti
+from tests.llm_runtime_helpers import make_llm_runtime
 
 pytest_plugins = ('pytest_asyncio',)
-
-
-@pytest.mark.parametrize('route', [ExtractionRoute.COMBINED, ExtractionRoute.SEPARATE])
-async def test_fork_extraction_hook_and_routes_keep_request_scope(monkeypatch, route):
-    """Interleaved fork hooks and built-in extractors must use each caller's database."""
-    import graphiti_core.graphiti as graphiti_module
-
-    graphiti, base_driver = _make_graphiti()
-    seen = []
-
-    class Hook:
-        async def extract_single_episode(self, context):
-            await asyncio.sleep(0)
-            assert context.clients.driver._database == context.episode.group_id
-            seen.append(('hook', context.episode.group_id))
-            return route
-
-    async def extract(clients, episode, *args, **kwargs):
-        await asyncio.sleep(0)
-        assert clients.driver._database == episode.group_id
-        seen.append(('extract', episode.group_id))
-        return ([], [], {}) if route is ExtractionRoute.COMBINED else ([], {})
-
-    graphiti.single_episode_extraction_hook = Hook()
-    monkeypatch.setattr(graphiti_module, 'extract_nodes_and_edges', extract)
-    monkeypatch.setattr(graphiti_module, 'extract_nodes', extract)
-
-    async def worker(group_id):
-        _, _, clients = graphiti._resolve_request_scope(group_id)
-        episode = EpisodicNode(
-            name='test',
-            group_id=group_id,
-            source=EpisodeType.message,
-            source_description='test',
-            content='Alice likes Bob',
-            valid_at=utc_now(),
-        )
-        await graphiti._extract_single_episode(
-            episode, [], None, None, {}, None, None, clients=clients
-        )
-
-    await asyncio.gather(worker('tenant_a'), worker('tenant_b'))
-    assert sorted(seen) == [
-        ('extract', 'tenant_a'),
-        ('extract', 'tenant_b'),
-        ('hook', 'tenant_a'),
-        ('hook', 'tenant_b'),
-    ]
-    assert graphiti.driver is base_driver
-    assert graphiti.clients.driver is base_driver
 
 
 class FakeDriver(GraphDriver):
@@ -108,6 +63,51 @@ class FakeDriver(GraphDriver):
     def __init__(self, database: str = 'default_db'):
         self._database = database
         self.clone_calls: list[str] = []
+        self._operations = Mock()
+
+    @property
+    def entity_node_ops(self) -> Any:
+        return self._operations
+
+    @property
+    def episode_node_ops(self) -> Any:
+        return self._operations
+
+    @property
+    def community_node_ops(self) -> Any:
+        return self._operations
+
+    @property
+    def saga_node_ops(self) -> Any:
+        return self._operations
+
+    @property
+    def entity_edge_ops(self) -> Any:
+        return self._operations
+
+    @property
+    def episodic_edge_ops(self) -> Any:
+        return self._operations
+
+    @property
+    def community_edge_ops(self) -> Any:
+        return self._operations
+
+    @property
+    def has_episode_edge_ops(self) -> Any:
+        return self._operations
+
+    @property
+    def next_episode_edge_ops(self) -> Any:
+        return self._operations
+
+    @property
+    def search_ops(self) -> Any:
+        return self._operations
+
+    @property
+    def graph_ops(self) -> Any:
+        return self._operations
 
     def clone(self, database: str) -> 'FakeDriver':
         self.clone_calls.append(database)
@@ -138,27 +138,22 @@ def _make_graphiti(database: str = 'default_db') -> tuple[Graphiti, FakeDriver]:
     driver = FakeDriver(database=database)
     clients = GraphitiClients(  # type: ignore[call-arg]
         driver=driver,
-        llm_client=Mock(spec=LLMClient),
+        llm_runtime=make_llm_runtime(Mock(spec=LLMClient)),
         embedder=Mock(spec=EmbedderClient),
         cross_encoder=Mock(spec=CrossEncoderClient),
         tracer=Mock(spec=Tracer),
     )
-    graphiti = Graphiti.__new__(Graphiti)
+    graphiti = make_bare_graphiti()
     graphiti.driver = driver
     graphiti.clients = clients
     return graphiti, driver
 
 
-def test_resolve_request_scope_none_group_id_reuses_shared_driver():
+def test_resolve_request_scope_rejects_missing_group_id():
     graphiti, driver = _make_graphiti()
 
-    group_id, scoped_driver, scoped_clients = graphiti._resolve_request_scope(None)
-
-    # Default group id for Neo4j is the empty string.
-    assert group_id == ''
-    # No clone occurred and the shared instances are reused as-is.
-    assert scoped_driver is driver
-    assert scoped_clients is graphiti.clients
+    with pytest.raises(GroupIdValidationError):
+        graphiti._resolve_request_scope(None)
     assert driver.clone_calls == []
 
 
@@ -171,6 +166,21 @@ def test_resolve_request_scope_matching_group_id_reuses_shared_driver():
     assert scoped_driver is driver
     assert scoped_clients is graphiti.clients
     assert driver.clone_calls == []
+
+
+def test_resolve_request_scope_supports_neptune_without_database_attribute():
+    graphiti, _ = _make_graphiti()
+    driver = NeptuneDriver.__new__(NeptuneDriver)
+    driver.clone = Mock(return_value=driver)
+    graphiti.driver = driver
+    graphiti.clients = graphiti.clients.model_copy(update={'driver': driver})
+
+    group_id, scoped_driver, scoped_clients = graphiti._resolve_request_scope('tenant_a')
+
+    assert group_id == 'tenant_a'
+    assert scoped_driver is driver
+    assert scoped_clients.driver is driver
+    driver.clone.assert_called_once_with(database='tenant_a')
 
 
 def test_resolve_request_scope_different_group_id_does_not_mutate_shared_state():
@@ -239,3 +249,53 @@ async def test_concurrent_group_ids_keep_independent_drivers():
     # Shared driver still points at the original default database.
     assert graphiti.driver._database == 'default_db'
     assert graphiti.clients.driver._database == 'default_db'
+
+
+@pytest.mark.parametrize('route', [ExtractionRoute.COMBINED, ExtractionRoute.SEPARATE])
+async def test_fork_extraction_hook_and_routes_keep_request_scope(monkeypatch, route):
+    """Interleaved fork hooks and built-in extractors must use each caller's database."""
+    graphiti, base_driver = _make_graphiti()
+    seen = []
+
+    class Hook:
+        async def extract_single_episode(self, context):
+            await asyncio.sleep(0)
+            assert context.clients.driver._database == context.episode.group_id
+            seen.append(('hook', context.episode.group_id))
+            return route
+
+    async def extract(clients, episode, *args, **kwargs):
+        await asyncio.sleep(0)
+        assert clients.driver._database == episode.group_id
+        seen.append(('extract', episode.group_id))
+        return ([], [], {}) if route is ExtractionRoute.COMBINED else ([], {})
+
+    async def noop(*a, **k):
+        return None
+
+    graphiti.single_episode_extraction_hook = Hook()
+    monkeypatch.setattr(graphiti_module, 'extract_nodes_and_edges', extract)
+    monkeypatch.setattr(graphiti_module, 'extract_nodes', extract)
+    monkeypatch.setattr(graphiti_module, 'classify_entity_subtypes', noop)
+
+    async def worker(group_id):
+        _, _, clients = graphiti._resolve_request_scope(group_id)
+        episode = EpisodicNode(
+            name='test',
+            group_id=group_id,
+            source=EpisodeType.message,
+            source_description='test',
+            content='Alice likes Bob',
+            valid_at=utc_now(),
+        )
+        await graphiti._extract_single_episode(episode, [], None, None, {}, None, None, clients)
+
+    await asyncio.gather(worker('tenant_a'), worker('tenant_b'))
+    assert sorted(seen) == [
+        ('extract', 'tenant_a'),
+        ('extract', 'tenant_b'),
+        ('hook', 'tenant_a'),
+        ('hook', 'tenant_b'),
+    ]
+    assert graphiti.driver is base_driver
+    assert graphiti.clients.driver is base_driver

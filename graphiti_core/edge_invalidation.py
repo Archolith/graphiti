@@ -42,12 +42,14 @@ Per reason:
   duplicate's, not ``cause_edge.valid_at``.
 
 Not covered: an extracted edge whose own ``invalid_at`` expires it on a non-duplicate
-resolution (no other cause exists), including ``add_triplet`` reusing a caller-supplied
-uuid.
+resolution (no other cause exists).
 
-Hook awaits may yield to a concurrent resolution of the same shared edge objects (bulk
-ingest); with a hook installed, every write after an await re-checks the edge and keeps an
-existing expiry and the earlier ``invalid_at``. With no hook, resolution is unchanged.
+The hook runs only in serial ``Graphiti.add_episode``. ``add_episode_bulk``, ``add_triplet``
+and concurrent ingestion raise when it is set, so it is never silently ignored.
+
+Hook awaits may yield to another task that shares the edge objects; with a hook installed,
+every write after an await re-checks the edge and keeps an existing expiry and the earlier
+``invalid_at``. With no hook, resolution is unchanged.
 """
 
 from dataclasses import dataclass

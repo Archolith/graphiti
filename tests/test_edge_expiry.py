@@ -1,4 +1,4 @@
-"""Focused no-DB tests for the fork-native edge-expiry hook.
+"""Focused no-DB tests for the fork-native edge-expiry hook, on the 1.0.1 client API.
 
 Covers:
 - no hook and an EXPIRE hook are identical to upstream (path 1 expires the edge)
@@ -8,21 +8,17 @@ Covers:
 - path 3 (older contradicted edges) is unchanged by the decision
 - invocation gates (no invalid_at, already expired, early return, exact-fact fast path)
 - strict invalid-return TypeError and hook exception propagation
-- call-site wiring: resolve_extracted_edges, dedupe_edges_bulk, add_triplet, and every
-  resolver call in graphiti_core; the no-hook call keeps the legacy signature
+- call-site wiring: resolve_extracted_edges threads the hook to the invalidation step
 """
 
 import ast
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
-import graphiti_core.graphiti as graphiti_module
-import graphiti_core.utils.bulk_utils as bulk_utils
-import graphiti_core.utils.maintenance.edge_operations as edge_ops
 from graphiti_core.cross_encoder import CrossEncoderClient
 from graphiti_core.driver.driver import GraphDriver
 from graphiti_core.edge_expiry import (
@@ -33,20 +29,23 @@ from graphiti_core.edge_expiry import (
 )
 from graphiti_core.edges import EntityEdge
 from graphiti_core.embedder import EmbedderClient
-from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
 from graphiti_core.graphiti import Graphiti
+from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.llm_client import LLMClient
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
+from graphiti_core.prompts import default_chat_prompt_library
 from graphiti_core.search.search_config import SearchResults
+from graphiti_core.utils.maintenance import edge_operations as edge_ops
 from graphiti_core.utils.maintenance.edge_operations import (
     resolve_extracted_edge,
     resolve_extracted_edges,
 )
+from tests.llm_runtime_helpers import make_clients_for, make_llm_runtime
 
 GROUP_ID = 'expiry_test_group'
-FIXED_NOW = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
-TRIP_START = datetime(2026, 3, 27, tzinfo=timezone.utc)
-TRIP_END = datetime(2026, 4, 1, tzinfo=timezone.utc)
+FIXED_NOW = datetime(2026, 10, 8, 12, 0, tzinfo=UTC)
+TRIP_START = datetime(2026, 3, 27, tzinfo=UTC)
+TRIP_END = datetime(2026, 4, 1, tzinfo=UTC)
 
 
 class RecordingExpiryHook:
@@ -58,7 +57,7 @@ class RecordingExpiryHook:
 
     async def decide_edge_expiry(self, context: EdgeExpiryContext) -> EdgeExpiryDecision:
         self.contexts.append(context)
-        return self.decision  # type: ignore[return-value]
+        return cast(EdgeExpiryDecision, self.decision)
 
 
 class RaisingExpiryHook:
@@ -105,7 +104,9 @@ def _episode() -> EpisodicNode:
     )
 
 
-def _llm(duplicate_facts: list[int] | None = None, contradicted_facts: list[int] | None = None):
+def _llm(
+    duplicate_facts: list[int] | None = None, contradicted_facts: list[int] | None = None
+) -> MagicMock:
     client = MagicMock()
     client.generate_response = AsyncMock(
         return_value={
@@ -116,12 +117,24 @@ def _llm(duplicate_facts: list[int] | None = None, contradicted_facts: list[int]
     return client
 
 
+def _clients(llm_client: object) -> GraphitiClients:
+    """A clients bundle whose dedupe prompt goes to ``llm_client``."""
+    return make_clients_for(
+        llm_client,
+        library=default_chat_prompt_library,
+        driver=MagicMock(),
+        embedder=MagicMock(),
+        cross_encoder=MagicMock(),
+        tracer=MagicMock(),
+    )
+
+
 async def _resolve(hook, *, related=None, existing=None, extracted=None, llm=None):
     extracted = extracted or _edge('Alice traveled to Rome from Mar 27 to Apr 1')
     related = related if related is not None else [_edge('Alice likes pasta', invalid_at=None)]
     kwargs = edge_expiry_kwargs(hook)
     resolved, invalidated, duplicates = await resolve_extracted_edge(
-        llm or _llm(),
+        _clients(llm or _llm()),
         extracted,
         related,
         existing or [],
@@ -352,12 +365,21 @@ async def test_hook_exception_propagates():
 
 
 def _patch_resolve_extracted_edges_deps(monkeypatch, captured: list[dict]):
-    # Upstream 0.31.2 split resolve_extracted_edge: resolve_extracted_edges dedupes every
-    # edge first, then runs _apply_temporal_invalidation (which takes the hooks) per edge.
-    async def fake_dedupe_extracted_edge(*args, **kwargs):
-        return args[1], [], []
+    # 1.0.1 dedupes every edge first, then runs the expiration step (which takes the
+    # hooks) per extracted edge.
+    async def fake_dedupe_extracted_edge(
+        extracted_edge,
+        related_edges,
+        existing_edges,
+        episode,
+        edge_type_candidates=None,
+        *,
+        clients,
+        **kwargs,
+    ):
+        return extracted_edge, [], []
 
-    async def fake_apply_temporal_invalidation(*args, **kwargs):
+    async def fake_apply_temporal_invalidation_with_hooks(*args, **kwargs):
         captured.append(kwargs)
         return []
 
@@ -365,20 +387,21 @@ def _patch_resolve_extracted_edges_deps(monkeypatch, captured: list[dict]):
         return [await aw for aw in aws]
 
     monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
-    monkeypatch.setattr(EntityEdge, 'get_between_nodes', AsyncMock(return_value=[]))
     monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
     monkeypatch.setattr(edge_ops, 'search', AsyncMock(return_value=SearchResults()))
     monkeypatch.setattr(edge_ops, '_dedupe_extracted_edge', fake_dedupe_extracted_edge)
-    monkeypatch.setattr(edge_ops, '_apply_temporal_invalidation', fake_apply_temporal_invalidation)
+    monkeypatch.setattr(
+        edge_ops,
+        'apply_temporal_invalidation_with_hooks',
+        fake_apply_temporal_invalidation_with_hooks,
+    )
 
 
 @pytest.mark.parametrize('with_hook', [True, False])
 async def test_resolve_extracted_edges_threads_hook(monkeypatch, with_hook):
     captured: list[dict] = []
     _patch_resolve_extracted_edges_deps(monkeypatch, captured)
-    clients = SimpleNamespace(
-        driver=MagicMock(), llm_client=MagicMock(), embedder=MagicMock(), cross_encoder=MagicMock()
-    )
+    clients = _clients(MagicMock())
     nodes = [
         EntityNode(uuid='source_uuid', name='Alice', group_id=GROUP_ID, labels=['Entity']),
         EntityNode(uuid='target_uuid', name='Rome', group_id=GROUP_ID, labels=['Entity']),
@@ -386,7 +409,7 @@ async def test_resolve_extracted_edges_threads_hook(monkeypatch, with_hook):
     hook = RecordingExpiryHook() if with_hook else None
 
     await resolve_extracted_edges(
-        clients,  # type: ignore[arg-type]
+        clients,
         [_edge('Alice traveled to Rome')],
         _episode(),
         nodes,
@@ -402,71 +425,18 @@ async def test_resolve_extracted_edges_threads_hook(monkeypatch, with_hook):
         assert 'edge_expiry_hook' not in captured[0]
 
 
-@pytest.mark.parametrize('with_hook', [True, False])
-async def test_dedupe_edges_bulk_threads_hook(monkeypatch, with_hook):
-    captured: list[dict] = []
-
-    async def fake_embeddings(embedder, edges):
-        for edge in edges:
-            edge.fact_embedding = [0.1, 0.2, 0.3]
-
-    async def fake_resolve_extracted_edge(*args, **kwargs):
-        captured.append(kwargs)
-        return args[1], [], []
-
-    monkeypatch.setattr(bulk_utils, 'create_entity_edge_embeddings', fake_embeddings)
-    monkeypatch.setattr(bulk_utils, 'resolve_extracted_edge', fake_resolve_extracted_edge)
-    clients = SimpleNamespace(llm_client=MagicMock(), embedder=MagicMock())
-    hook = RecordingExpiryHook() if with_hook else None
-
-    await bulk_utils.dedupe_edges_bulk(
-        clients,  # type: ignore[arg-type]
-        [[_edge('Alice traveled to Rome')]],
-        [(_episode(), [])],
-        [],
-        {},
-        {},
-        **edge_expiry_kwargs(hook),
-    )
-
-    assert len(captured) == 1
-    if with_hook:
-        assert captured[0].get('edge_expiry_hook') is hook
-    else:
-        assert 'edge_expiry_hook' not in captured[0]
-
-
-async def test_dedupe_edges_bulk_reaches_real_resolver_hook(monkeypatch):
-    async def fake_embeddings(embedder, edges):
-        for edge in edges:
-            edge.fact_embedding = [0.1, 0.2, 0.3]
-
-    monkeypatch.setattr(bulk_utils, 'create_entity_edge_embeddings', fake_embeddings)
-    ended = _edge('Alice traveled to Rome in spring')
-    other = _edge('Alice liked Rome a lot', invalid_at=None)
-    clients = SimpleNamespace(llm_client=_llm(), embedder=MagicMock())
-    hook = RecordingExpiryHook()
-
-    await bulk_utils.dedupe_edges_bulk(
-        clients,  # type: ignore[arg-type]
-        [[ended, other]],
-        [(_episode(), [])],
-        [],
-        {},
-        {},
-        edge_expiry_hook=hook,
-    )
-
-    assert [c.extracted_edge.uuid for c in hook.contexts] == [ended.uuid]
-    assert ended.expired_at is None
+# --- constructor -------------------------------------------------------------------------
 
 
 def _make_full_graphiti(edge_expiry_hook=None) -> Graphiti:
+    llm_client = Mock(spec=LLMClient)
+    llm_client.max_tokens = 32768
+    llm_client.generate_response = AsyncMock()
     return Graphiti(
         graph_driver=Mock(spec=GraphDriver),
-        llm_client=Mock(spec=LLMClient),
         embedder=Mock(spec=EmbedderClient),
         cross_encoder=Mock(spec=CrossEncoderClient),
+        llm_runtime=make_llm_runtime(llm_client, library=default_chat_prompt_library),
         edge_expiry_hook=edge_expiry_hook,
     )
 
@@ -479,159 +449,6 @@ def test_graphiti_constructor_stores_edge_expiry_hook():
 
 def test_graphiti_bypassing_init_defaults_to_no_hook():
     assert Graphiti.__new__(Graphiti).edge_expiry_hook is None
-
-
-async def _run_add_triplet(monkeypatch, graphiti: Graphiti) -> list[dict]:
-    source = EntityNode(name='Alice', group_id=GROUP_ID, labels=['Entity'])
-    target = EntityNode(name='Rome', group_id=GROUP_ID, labels=['Entity'])
-    source.name_embedding = [0.1]
-    target.name_embedding = [0.1]
-    edge = EntityEdge(
-        source_node_uuid=source.uuid,
-        target_node_uuid=target.uuid,
-        name='TRAVELED_TO',
-        group_id=GROUP_ID,
-        fact='Alice traveled to Rome',
-        episodes=[],
-        created_at=FIXED_NOW,
-        fact_embedding=[0.1],
-    )
-    captured: list[dict] = []
-
-    async def fake_resolve_nodes(clients, extracted_nodes, *args, **kwargs):
-        return [extracted_nodes[0]], {}, []
-
-    async def fake_get_node_by_uuid(driver, node_uuid):
-        raise NodeNotFoundError(node_uuid)
-
-    async def fake_get_edge_by_uuid(driver, edge_uuid):
-        raise EdgeNotFoundError(edge_uuid)
-
-    async def fake_search(*args, **kwargs):
-        result = Mock()
-        result.edges = []
-        return result
-
-    async def fake_resolve_extracted_edge(*args, **kwargs):
-        captured.append({'args': args, 'kwargs': kwargs})
-        return edge, [], []
-
-    async def noop(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(graphiti_module.EntityNode, 'get_by_uuid', fake_get_node_by_uuid)
-    monkeypatch.setattr(graphiti_module.EntityEdge, 'get_by_uuid', fake_get_edge_by_uuid)
-    monkeypatch.setattr(graphiti_module.EntityEdge, 'get_between_nodes', AsyncMock(return_value=[]))
-    monkeypatch.setattr(graphiti_module, 'search', fake_search)
-    monkeypatch.setattr(graphiti_module, 'resolve_extracted_edge', fake_resolve_extracted_edge)
-    monkeypatch.setattr(graphiti_module, 'create_entity_edge_embeddings', noop)
-    monkeypatch.setattr(graphiti_module, 'create_entity_node_embeddings', noop)
-    monkeypatch.setattr(graphiti_module, 'add_nodes_and_edges_bulk', noop)
-    monkeypatch.setattr(graphiti_module, 'resolve_extracted_nodes', fake_resolve_nodes)
-
-    await graphiti.add_triplet(source, edge, target)
-    return captured
-
-
-async def test_add_triplet_threads_hook(monkeypatch):
-    hook = RecordingExpiryHook()
-    captured = await _run_add_triplet(monkeypatch, _make_full_graphiti(hook))
-    assert len(captured) == 1
-    assert _without_upstream_clients(captured[0]['kwargs']) == {'edge_expiry_hook': hook}
-
-
-async def test_add_triplet_no_hook_uses_legacy_signature(monkeypatch):
-    captured = await _run_add_triplet(monkeypatch, _make_full_graphiti())
-    assert len(captured) == 1
-    assert _without_upstream_clients(captured[0]['kwargs']) == {}
-
-
-def _without_upstream_clients(kwargs: dict) -> dict:
-    """Upstream 0.31.2 add_triplet always passes ``clients=self.clients``; drop only that."""
-    kwargs = dict(kwargs)
-    assert 'clients' in kwargs
-    del kwargs['clients']
-    return kwargs
-
-
-_RESOLVER_CALLS = {
-    'resolve_extracted_edge',
-    'resolve_extracted_edges',
-    'dedupe_edges_bulk',
-    '_apply_temporal_invalidation',
-}
-
-
-def _resolver_calls(path: Path) -> list[ast.Call]:
-    tree = ast.parse(path.read_text(encoding='utf-8'))
-    calls = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            name = func.id if isinstance(func, ast.Name) else getattr(func, 'attr', None)
-            if name in _RESOLVER_CALLS:
-                calls.append(node)
-    return calls
-
-
-def _names_edge_expiry_hook(arg: ast.expr) -> bool:
-    """The argument is ``edge_expiry_hook`` or ``<obj>.edge_expiry_hook``, never a literal."""
-    if isinstance(arg, ast.Name):
-        return arg.id == 'edge_expiry_hook'
-    return isinstance(arg, ast.Attribute) and arg.attr == 'edge_expiry_hook'
-
-
-def test_structural_guard_rejects_wrong_hook_arguments():
-    for source in (
-        'f(**edge_expiry_kwargs(None))',
-        'f(**edge_expiry_kwargs(self.identity_gate_hook))',
-        'f(**edge_expiry_kwargs())',
-    ):
-        call = ast.parse(source, mode='eval').body
-        assert isinstance(call, ast.Call)
-        inner = call.keywords[0].value
-        assert isinstance(inner, ast.Call)
-        assert not (len(inner.args) == 1 and _names_edge_expiry_hook(inner.args[0]))
-    for source in ('edge_expiry_hook', 'self.edge_expiry_hook'):
-        assert _names_edge_expiry_hook(ast.parse(source, mode='eval').body)
-
-
-def test_every_resolver_call_in_graphiti_core_threads_the_hook():
-    """Structural guard: a new resolver call site without the hook would bypass it."""
-    package = Path(__file__).resolve().parents[1] / 'graphiti_core'
-    found = 0
-    for path in package.rglob('*.py'):
-        # graphiti_core/ingestion/ is exempt: Graphiti.add_episode and add_episode_bulk raise
-        # ValueError before routing to it when any fork seam is set
-        # (_reject_fork_seams_for_concurrent_ingestion).
-        if 'ingestion' in path.relative_to(package).parts[:1]:
-            continue
-        for call in _resolver_calls(path):
-            found += 1
-            threaded = [
-                kw
-                for kw in call.keywords
-                if kw.arg is None
-                and isinstance(kw.value, ast.Call)
-                and isinstance(kw.value.func, ast.Name)
-                and kw.value.func.id == 'edge_expiry_kwargs'
-                and len(kw.value.args) == 1
-                and _names_edge_expiry_hook(kw.value.args[0])
-            ]
-            assert threaded, f'{path.name}:{call.lineno} does not thread edge_expiry_hook'
-    # graphiti.py x4, bulk_utils.py x1, edge_operations.py x2 (_apply_temporal_invalidation
-    # from resolve_extracted_edges and resolve_extracted_edge since upstream 0.31.2)
-    assert found == 7
-
-
-def test_no_menhir_imports_in_edge_expiry_mechanism():
-    path = Path(__file__).resolve().parents[1] / 'graphiti_core' / 'edge_expiry.py'
-    tree = ast.parse(path.read_text(encoding='utf-8'))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            assert not node.module.lower().startswith('menhir')
-        elif isinstance(node, ast.Import):
-            assert all(not alias.name.lower().startswith('menhir') for alias in node.names)
 
 
 # --- review follow-ups (PR #5) ------------------------------------------------------------
@@ -782,3 +599,16 @@ async def test_expire_hook_matches_no_hook_baseline(scenario):
     assert _snapshot(resolved) == _snapshot(baseline)
     assert [_snapshot(e) for e in invalidated] == [_snapshot(e) for e in base_inv]
     assert [_snapshot(e) for e in duplicates] == [_snapshot(e) for e in base_dup]
+
+
+# --- neutral mechanism -------------------------------------------------------------------
+
+
+def test_no_menhir_imports_in_edge_expiry_mechanism():
+    path = Path(__file__).resolve().parents[1] / 'graphiti_core' / 'edge_expiry.py'
+    tree = ast.parse(path.read_text(encoding='utf-8'))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.lower().startswith('menhir')
+        elif isinstance(node, ast.Import):
+            assert all(not alias.name.lower().startswith('menhir') for alias in node.names)

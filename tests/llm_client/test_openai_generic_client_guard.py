@@ -17,7 +17,9 @@ from pydantic import BaseModel
 from graphiti_core.errors import GraphitiRequestTooLargeError
 from graphiti_core.llm_client.config import LLMConfig
 from graphiti_core.llm_client.errors import EmptyResponseError, RateLimitError
+from graphiti_core.llm_client.llm_runtime import LLMRuntime
 from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
+from graphiti_core.llm_client.prompt_config import LLMTransport, PromptRoutes
 from graphiti_core.llm_client.request_guard import (
     LLMRequestContext,
     LLMResponseMetadata,
@@ -207,10 +209,9 @@ async def test_resolver_receives_request_scoped_context():
     resolver = RecordingResolver(ceiling=100_000)
     client, _ = _make_client(guard=RequestGuard(ceiling_resolver=resolver))
 
-    await client.generate_response(_messages(), group_id='episode-42', prompt_name='extract_nodes')
+    await client.generate_response(_messages(), prompt_name='extract_nodes')
 
     context = resolver.contexts[0]
-    assert context.group_id == 'episode-42'
     assert context.prompt_name == 'extract_nodes'
     assert context.model == 'test-model'
     assert context.endpoint == 'http://127.0.0.1:8080/v1'
@@ -282,7 +283,7 @@ async def test_no_guard_keeps_legacy_behavior_and_wire_shape():
     client, completions = _make_client()
 
     result = await client.generate_response(
-        _messages(), response_model=ResponseModel, group_id='g', prompt_name='p'
+        _messages(), response_model=ResponseModel, prompt_name='p'
     )
 
     call = completions.create_calls[0]
@@ -346,13 +347,13 @@ async def test_no_cross_request_context_leakage():
         guard=RequestGuard(ceiling_resolver=resolver, lifecycle_hook=lifecycle)
     )
 
-    await client.generate_response(_messages(), group_id='episode-1')
-    await client.generate_response(_messages(), group_id='episode-2')
+    await client.generate_response(_messages(), prompt_name='prompt-1')
+    await client.generate_response(_messages(), prompt_name='prompt-2')
 
-    assert [c.group_id for c in resolver.contexts] == ['episode-1', 'episode-2']
+    assert [c.prompt_name for c in resolver.contexts] == ['prompt-1', 'prompt-2']
     assert lifecycle.started[0] is not lifecycle.started[1]
-    assert lifecycle.started[0].group_id == 'episode-1'
-    assert lifecycle.started[1].group_id == 'episode-2'
+    assert lifecycle.started[0].prompt_name == 'prompt-1'
+    assert lifecycle.started[1].prompt_name == 'prompt-2'
 
 
 async def test_sequential_requests_get_independent_contexts():
@@ -367,17 +368,41 @@ async def test_sequential_requests_get_independent_contexts():
     assert first.estimated_tokens == second.estimated_tokens
 
 
+async def test_runtime_complete_reports_prompt_name_and_routed_model_to_guard():
+    lifecycle = RecordingLifecycle()
+    client, completions = _make_client(
+        guard=RequestGuard(lifecycle_hook=lifecycle), model='gpt-6-luna'
+    )
+    transport = LLMTransport(client, models=['gpt-6-luna', 'gpt-4.1-mini'])
+    runtime = LLMRuntime(
+        model=transport.model('gpt-6-luna'),
+        routes=PromptRoutes(
+            extract_nodes=PromptRoutes.ExtractNodes(
+                extract_message=transport.model('gpt-4.1-mini')
+            ),
+        ),
+    )
+
+    await runtime.complete(
+        'extract_nodes.extract_message',
+        {
+            'episode_content': 'hi',
+            'previous_episodes': [],
+            'custom_extraction_instructions': '',
+            'entity_types': [],
+            'source_description': 't',
+        },
+    )
+
+    assert len(lifecycle.started) == 1
+    assert lifecycle.started[0].prompt_name == 'extract_nodes.extract_message'
+    assert lifecycle.started[0].model == 'gpt-4.1-mini'
+    assert completions.create_calls[0]['model'] == 'gpt-4.1-mini'
+
+
 # ---------------------------------------------------------------------------
 # Response parsing / shape variants
 # ---------------------------------------------------------------------------
-
-
-async def test_prose_wrapped_json_is_normalized():
-    client, _ = _make_client(content='Here is your JSON: {"foo": "bar"} — hope it helps!')
-
-    result = await client.generate_response(_messages())
-
-    assert result == {'foo': 'bar'}
 
 
 async def test_fenced_json_still_parses():
@@ -398,7 +423,7 @@ async def test_unparseable_output_still_raises_json_decode_error():
     client, completions = _make_client(content='not json at all')
 
     with pytest.raises(json.JSONDecodeError):
-        await client._generate_response(_messages())
+        await client._generate_response(_messages(), model=client.model)
 
     assert len(completions.create_calls) == 1
 
@@ -419,7 +444,7 @@ async def test_empty_choices_raises_empty_response_error():
     completions.create = _create  # type: ignore[method-assign]
 
     with pytest.raises(EmptyResponseError):
-        await client._generate_response(_messages())
+        await client._generate_response(_messages(), model=client.model)
 
 
 # ---------------------------------------------------------------------------
@@ -501,7 +526,7 @@ async def test_parse_failure_exposes_response_metadata_exactly_once():
     )
 
     with pytest.raises(json.JSONDecodeError):
-        await client._generate_response(_messages())
+        await client._generate_response(_messages(), model=client.model)
 
     assert len(completions.create_calls) == 1
     assert len(listener.failures) == 1
@@ -526,7 +551,7 @@ async def test_empty_response_failure_carries_metadata_exactly_once():
     )
 
     with pytest.raises(EmptyResponseError):
-        await client._generate_response(_messages())
+        await client._generate_response(_messages(), model=client.model)
 
     assert len(listener.failures) == 1
     _, error, phase, metadata = listener.failures[0]
@@ -551,7 +576,7 @@ async def test_rate_limit_failure_is_observable_exactly_once():
     )
 
     with pytest.raises(RateLimitError) as exc_info:
-        await client._generate_response(_messages())
+        await client._generate_response(_messages(), model=client.model)
 
     # Translated Graphiti error preserved, chained from the provider error...
     assert isinstance(exc_info.value, RateLimitError)
@@ -574,7 +599,7 @@ async def test_context_length_failure_observed_exactly_once_before_normalization
     )
 
     with pytest.raises(GraphitiRequestTooLargeError):
-        await client._generate_response(_messages())
+        await client._generate_response(_messages(), model=client.model)
 
     assert len(listener.failures) == 1
     _, error, phase, _ = listener.failures[0]
@@ -616,11 +641,9 @@ async def test_correlation_provider_populates_correlation_id_for_all_hooks():
         )
     )
 
-    await client.generate_response(_messages(), group_id='partition-a', prompt_name='extract_nodes')
+    await client.generate_response(_messages(), prompt_name='extract_nodes')
 
-    # The raw context group_id is a partition, not an episode key; the provider
-    # supplied the opaque per-request correlation id.
-    assert provider.seen[0].group_id == 'partition-a'
+    # The provider supplied the opaque per-request correlation id.
     assert provider.seen[0].correlation_id is None
     assert resolver.contexts[0].correlation_id == 'episode-1'
     assert lifecycle.started[0].correlation_id == 'episode-1'
@@ -687,7 +710,7 @@ async def test_provider_correlation_does_not_leak_across_requests():
 
 
 # ---------------------------------------------------------------------------
-# Adversarial payload extraction (finding 3)
+# Payload extraction
 # ---------------------------------------------------------------------------
 
 
@@ -730,3 +753,30 @@ async def test_payload_extraction_survives_end_to_end_with_trailing_fragment():
     client, _ = _make_client(content='{"foo": "bar"} note: {incomplete')
 
     assert await client.generate_response(_messages()) == {'foo': 'bar'}
+
+
+async def test_prose_wrapped_json_is_normalized():
+    client, _ = _make_client(content='Here is your JSON: {"foo": "bar"} — hope it helps!')
+
+    result = await client.generate_response(_messages())
+
+    assert result == {'foo': 'bar'}
+
+
+@pytest.mark.parametrize(
+    ('model', 'param'),
+    [
+        ('gpt-5-mini', 'max_completion_tokens'),
+        ('o1', 'max_completion_tokens'),
+        ('o4-mini', 'max_completion_tokens'),
+        ('gpt-4.1-mini', 'max_tokens'),
+        ('qwen3', 'max_tokens'),
+    ],
+)
+async def test_token_limit_parameter_matches_the_model_family(model, param):
+    client, completions = _make_client()
+
+    await client.generate_response(_messages(), model=model)
+
+    sent = completions.create_calls[0]
+    assert {'max_tokens', 'max_completion_tokens'} & set(sent) == {param}

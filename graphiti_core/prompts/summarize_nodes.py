@@ -15,13 +15,13 @@ limitations under the License.
 """
 
 from abc import ABC, abstractmethod
-from typing import Any, Protocol, TypedDict
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from graphiti_core.utils.text_utils import MAX_SUMMARY_CHARS
 
-from .models import ChatPrompt, Message, PromptFunction, PromptVersion
+from .models import ChatPrompt, Message
 from .prompt_helpers import to_prompt_json
 
 
@@ -39,61 +39,27 @@ class SummaryDescription(BaseModel):
     description: str = Field(..., description='One sentence description of the provided summary')
 
 
-class Prompt(Protocol):
-    summarize_pair: PromptVersion
-    summarize_context: PromptVersion
-    summary_description: PromptVersion
-
-
-class Versions(TypedDict):
-    summarize_pair: PromptFunction
-    summarize_context: PromptFunction
-    summary_description: PromptFunction
-
-
 def summarize_pair(context: dict[str, Any]) -> list[Message]:
     return [
         Message(
             role='system',
-            content='You are a concise knowledge-graph assistant. Merge two structured summaries into one. Output key:value pairs only.',
+            content='You are a helpful assistant that combines summaries into a single dense factual summary.',
         ),
         Message(
             role='user',
             content=f"""
-        Merge these two summaries into one structured key:value summary.
-        Format: key:value pairs separated by ' | '. Max 150 characters total.
-        Keep the most current/specific values. Drop duplicates.
+        Synthesize the information from the following two summaries into a single information-dense summary.
+
+        IMPORTANT:
+        - Preserve all materially relevant names, roles, places, dates, counts, and changes over time that are explicitly supported.
+        - Prefer compact factual sentences over vague thematic phrasing.
+        - When the durable fact is the content of what was said, state the content directly instead of narrating that it was said.
+        - Use communication verbs only when the act of speaking, asking, sharing, presenting, or announcing is itself the important fact.
+        - Avoid filler verbs like "mentioned", "described", "stated", "reported", "noted", "discussed", "referenced", and "indicated" unless the communication act itself matters.
+        - SUMMARIES MUST BE LESS THAN {MAX_SUMMARY_CHARS} CHARACTERS.
 
         Summaries:
-        {context.get('node_summaries', '')}
-        """,
-        ),
-    ]
-
-
-def summarize_context(context: dict[str, Any]) -> list[Message]:
-    return [
-        Message(
-            role='system',
-            content='You are a concise knowledge-graph assistant. Output structured key:value facts only. No prose, no explanation.',
-        ),
-        Message(
-            role='user',
-            content=f"""
-        Summarize the ENTITY using ONLY facts from the MESSAGES.
-        Format: key:value pairs separated by ' | '. Max 150 characters total.
-        Focus on: what it is, its role/status, key attributes. Omit filler words.
-
-        Good example: "project:cth.mcp.memory | stack:Neo4j+SQLite | status:M4 active | role:memory graph"
-        Bad example: "The cth.mcp.memory system is a project that uses Neo4j. It is currently in M4 phase."
-
-        <MESSAGES>
-        {context.get('previous_episodes', '')}
-        {context.get('episode_content', '')}
-        </MESSAGES>
-
-        <ENTITY>{context.get('node_name', '')}</ENTITY>
-        <ENTITY CONTEXT>{context.get('node_summary', '')}</ENTITY CONTEXT>
+        {to_prompt_json(context['node_summaries'])}
         """,
         ),
     ]
@@ -118,19 +84,9 @@ def summary_description(context: dict[str, Any]) -> list[Message]:
     ]
 
 
-versions: Versions = {
-    'summarize_pair': summarize_pair,
-    'summarize_context': summarize_context,
-    'summary_description': summary_description,
-}
-
-
 class SummarizeNodesPrompts(ABC):
     @abstractmethod
     def summarize_pair(self, context: dict[str, Any]) -> ChatPrompt: ...
-
-    @abstractmethod
-    def summarize_context(self, context: dict[str, Any]) -> ChatPrompt: ...
 
     @abstractmethod
     def summary_description(self, context: dict[str, Any]) -> ChatPrompt: ...
@@ -139,9 +95,6 @@ class SummarizeNodesPrompts(ABC):
 class DefaultSummarizeNodesPrompts(SummarizeNodesPrompts):
     def summarize_pair(self, context: dict[str, Any]) -> ChatPrompt:
         return ChatPrompt.from_messages(summarize_pair(context))
-
-    def summarize_context(self, context: dict[str, Any]) -> ChatPrompt:
-        return ChatPrompt.from_messages(summarize_context(context))
 
     def summary_description(self, context: dict[str, Any]) -> ChatPrompt:
         return ChatPrompt.from_messages(summary_description(context))

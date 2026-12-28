@@ -9,7 +9,7 @@ Needs a disposable Neo4j: set GRAPHITI_SAVE_TEST_NEO4J_URI (same gate as the oth
 """
 
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -19,12 +19,15 @@ from graphiti_core.edges import EntityEdge
 from graphiti_core.nodes import EntityNode
 from graphiti_core.search.search import search
 from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF
-from graphiti_core.search.search_filters import SearchFilters
+from graphiti_core.tracer import NoOpTracer
 
 URI = os.getenv('GRAPHITI_SAVE_TEST_NEO4J_URI')
-pytestmark = pytest.mark.skipif(not URI, reason='GRAPHITI_SAVE_TEST_NEO4J_URI not set')
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(not URI, reason='GRAPHITI_SAVE_TEST_NEO4J_URI not set'),
+]
 
-NOW = datetime(2024, 3, 1, tzinfo=timezone.utc)
+NOW = datetime(2024, 3, 1, tzinfo=UTC)
 EMBEDDING = [0.1, 0.2, 0.3]
 FACT = 'Acme stores session state in Redis'
 
@@ -39,6 +42,7 @@ async def driver():
         password=os.getenv('GRAPHITI_SAVE_TEST_NEO4J_PASSWORD', 'testpassword'),
     )
     await drv.build_indices_and_constraints()
+    await drv.execute_query('CALL db.awaitIndexes(60)')
     created: list[str] = []
     drv.created_uuids = created  # type: ignore[attr-defined]
     try:
@@ -53,7 +57,7 @@ async def _edge(driver, group: str) -> EntityEdge:
     redis = EntityNode(name='Redis', group_id=group, labels=['Entity'], created_at=NOW)
     for node in (acme, redis):
         node.name_embedding = EMBEDDING
-        await node.save(driver)
+        await driver.entity_node_ops.save(driver, node)
         driver.created_uuids.append(node.uuid)
     edge = EntityEdge(
         group_id=group,
@@ -66,7 +70,7 @@ async def _edge(driver, group: str) -> EntityEdge:
         created_at=NOW,
         valid_at=NOW,
     )
-    await edge.save(driver)
+    await driver.entity_edge_ops.save(driver, edge)
     return edge
 
 
@@ -76,14 +80,14 @@ async def test_default_group_search_excludes_other_groups(driver):
     clients = MagicMock()
     clients.driver = driver
     clients.max_coroutines = None
+    clients.tracer = NoOpTracer()
 
     def found(group_ids):
         return search(
             clients,
             FACT,
-            group_ids,
-            EDGE_HYBRID_SEARCH_RRF,
-            SearchFilters(),
+            group_ids=group_ids,
+            config=EDGE_HYBRID_SEARCH_RRF,
             query_vector=EMBEDDING,
         )
 

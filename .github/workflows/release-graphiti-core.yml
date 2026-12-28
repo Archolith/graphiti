@@ -61,7 +61,7 @@ jobs:
                   raise SystemExit("fork wheel must contain one METADATA file")
               metadata = BytesParser().parsebytes(archive.read(metadata_files[0]))
               if (metadata["Name"], metadata["Version"]) != (
-                  "archolith-graphiti-core", "0.32.1.post7"
+                  "archolith-graphiti-core", "1.0.1.post1"
               ):
                   raise SystemExit("fork wheel name or version differs from reviewed release")
               required_hooks = {
@@ -72,6 +72,7 @@ jobs:
                   "graphiti_core/identity_gate.py",
                   "graphiti_core/node_pre_resolution.py",
                   "graphiti_core/publish_fence.py",
+                  "graphiti_core/seeded_uuids.py",
                   "graphiti_core/llm_client/request_guard.py",
               }
               if not required_hooks.issubset(names):

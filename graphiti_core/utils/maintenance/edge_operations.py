@@ -14,18 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from time import time
 from typing import TYPE_CHECKING, Any
 
-import httpx
-import openai
-from pydantic import BaseModel
-from typing_extensions import LiteralString
+from pydantic import BaseModel, ValidationError
 
-from graphiti_core.driver.driver import GraphDriver, GraphProvider
 from graphiti_core.edge_expiry import (
     EdgeExpiryContext,
     EdgeExpiryDecision,
@@ -46,36 +43,47 @@ from graphiti_core.edges import (
     EntityEdge,
     EpisodicEdge,
     create_entity_edge_embeddings,
+    reconcile_edge_copies,
 )
+from graphiti_core.errors import GraphitiRequestTooLargeError
 from graphiti_core.graphiti_types import (
     GraphitiClients,
     generate_prompt_response,
-    uses_prompt_routing,
 )
 from graphiti_core.helpers import semaphore_gather
-from graphiti_core.llm_client import LLMClient
-from graphiti_core.llm_client.client import RateLimitError
 from graphiti_core.llm_client.config import ModelSize
+from graphiti_core.llm_client.decisions_client_base import DecisionsClientBase
+from graphiti_core.llm_client.errors import EmptyResponseError, OutputTruncatedError, RefusalError
 from graphiti_core.nodes import CommunityNode, EntityNode, EpisodicNode
-from graphiti_core.prompts import prompt_library
-from graphiti_core.prompts.dedupe_edges import EdgeDuplicate, EdgeDuplicateBatch
+from graphiti_core.prompts.dedupe_edges import (
+    DedupeEdgesPrompts,
+    DefaultDedupeEdgesPrompts,
+    EdgeDuplicate,
+    EdgeDuplicateBatch,
+)
 from graphiti_core.prompts.extract_edges import Edge as ExtractedEdge
 from graphiti_core.prompts.extract_edges import (
     EdgeTimestamps,
     ExtractedEdges,
 )
+from graphiti_core.prompts.lib import _OverrideGroup
 from graphiti_core.prompts.prompt_helpers import to_prompt_json
 from graphiti_core.search.search import search
-from graphiti_core.search.search_config import SearchResults
 from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF
 from graphiti_core.search.search_filters import SearchFilters
 from graphiti_core.utils.datetime_utils import ensure_utc, utc_now
 from graphiti_core.utils.maintenance.attribute_utils import apply_capped_attributes
 from graphiti_core.utils.maintenance.dangling_endpoints import (
-    materialize_dangling_endpoint_node,
     prune_unreferenced_materialized_nodes,
+    resolve_endpoint,
 )
-from graphiti_core.utils.maintenance.dedup_helpers import _normalize_string_exact
+from graphiti_core.utils.maintenance.dedup_helpers import normalize_string_exact
+from graphiti_core.utils.maintenance.edge_type_hierarchy import (
+    classify_edge_subtypes,
+    is_strict_ancestor,
+    top_level_edge_types,
+)
+from graphiti_core.utils.maintenance.extraction_utils import build_edge_types_context
 from graphiti_core.utils.maintenance.temporal_edge_utils import (
     apply_extracted_timestamps,
     normalize_future_temporal_bounds,
@@ -89,10 +97,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_EDGE_NAME = 'RELATES_TO'
 
-# Bounded batching limits for multi-edge semantic deduplication (Menhir #91 Path B).
+# Limits of one batched dedupe call (batch_edge_dedupe). A bigger set is split into chunks.
 EDGE_DEDUP_BATCH_MAX_ITEMS = 12
 EDGE_DEDUP_BATCH_MAX_CHARS = 24_000
-_DEFAULT_RESOLVE_EDGE_PROMPT = prompt_library.dedupe_edges.resolve_edge
 
 
 def build_episodic_edges(
@@ -193,39 +200,21 @@ async def extract_edges(
     initial_node_uuids = {node.uuid for node in nodes}
 
     extract_edges_max_tokens = 16384
-    llm_client = clients.llm_client
 
-    # Build mapping from edge type name to list of valid signatures
-    edge_type_signatures_map: dict[str, list[tuple[str, str]]] = {}
-    for signature, edge_type_names in edge_type_map.items():
-        for edge_type in edge_type_names:
-            if edge_type not in edge_type_signatures_map:
-                edge_type_signatures_map[edge_type] = []
-            edge_type_signatures_map[edge_type].append(signature)
-
-    edge_types_context = (
-        [
-            {
-                'fact_type_name': type_name,
-                'fact_type_signatures': edge_type_signatures_map.get(
-                    type_name, [('Entity', 'Entity')]
-                ),
-                'fact_type_description': type_model.__doc__,
-            }
-            for type_name, type_model in edge_types.items()
-        ]
-        if edge_types is not None
-        else []
+    prompt_edge_types = top_level_edge_types(edge_types)
+    edge_types_context = build_edge_types_context(
+        prompt_edge_types,
+        edge_type_map,
     )
     if strict_edge_types and not edge_types_context:
         logger.debug('No edge types available for strict edge extraction')
         return [], []
 
-    allowed_edge_type_names = set(edge_types or {}) if strict_edge_types else None
+    allowed_edge_type_names = set(prompt_edge_types or {}) if strict_edge_types else None
 
     # Build normalized name-to-node mapping for validation / materialization
     name_to_node: dict[str, EntityNode] = {
-        _normalize_string_exact(node.name): node for node in nodes
+        normalize_string_exact(node.name): node for node in nodes
     }
 
     # Build episode attribution instructions for multi-episode extraction
@@ -246,7 +235,7 @@ async def extract_edges(
     latest_episode = max(episodes, key=lambda ep: ep.valid_at)
     context = {
         'episode_content': concatenate_episodes(episodes),
-        'nodes': [{'name': node.name, 'entity_types': node.labels} for node in nodes],
+        'nodes': [{'name': node.name, 'entity_types': sorted(node.labels)} for node in nodes],
         'previous_episodes': [
             {
                 'content': ep.content,
@@ -262,18 +251,16 @@ async def extract_edges(
     }
 
     llm_response = await generate_prompt_response(
-        llm_client,
+        clients,
         'extract_edges.edge',
-        prompt_library.extract_edges.edge,
         context,
-        clients=clients,
         response_model=ExtractedEdges,
         max_tokens=extract_edges_max_tokens,
-        group_id=group_id or primary_episode.group_id,
     )
     all_edges_data = ExtractedEdges(**llm_response).edges
 
-    edge_group_id = group_id or primary_episode.group_id
+    # '' is a real group id; fall back to the episode's group only when none was given.
+    edge_group_id = group_id if group_id is not None else primary_episode.group_id
 
     # Validate entity names; materialize dangling endpoints only for edges we keep
     edges_data: list[ExtractedEdge] = []
@@ -297,23 +284,18 @@ async def extract_edges(
             )
             continue
 
-        source_node = name_to_node.get(_normalize_string_exact(source_name))
-        if source_node is None:
-            source_node = materialize_dangling_endpoint_node(
-                source_name,
-                group_id=edge_group_id,
-                name_to_node=name_to_node,
-                nodes=nodes,
-            )
-
-        target_node = name_to_node.get(_normalize_string_exact(target_name))
-        if target_node is None:
-            target_node = materialize_dangling_endpoint_node(
-                target_name,
-                group_id=edge_group_id,
-                name_to_node=name_to_node,
-                nodes=nodes,
-            )
+        source_node, _ = resolve_endpoint(
+            source_name,
+            group_id=edge_group_id,
+            name_to_node=name_to_node,
+            nodes=nodes,
+        )
+        target_node, _ = resolve_endpoint(
+            target_name,
+            group_id=edge_group_id,
+            name_to_node=name_to_node,
+            nodes=nodes,
+        )
 
         # Keep canonical names on the edge payload for the conversion loop below
         edge_data.source_entity_name = source_node.name
@@ -341,12 +323,8 @@ async def extract_edges(
         invalid_at_datetime = None
 
         # Names already validated / rewritten to canonical node names above
-        source_node = name_to_node.get(_normalize_string_exact(edge_data.source_entity_name))
-        target_node = name_to_node.get(_normalize_string_exact(edge_data.target_entity_name))
-
-        if source_node is None or target_node is None:
-            logger.warning('Could not find source or target node for extracted edge')
-            continue
+        source_node = name_to_node[normalize_string_exact(edge_data.source_entity_name)]
+        target_node = name_to_node[normalize_string_exact(edge_data.target_entity_name)]
 
         source_node_uuid = source_node.uuid
         target_node_uuid = target_node.uuid
@@ -392,7 +370,7 @@ async def extract_edges(
             source_node_uuid=source_node_uuid,
             target_node_uuid=target_node_uuid,
             name=edge_data.relation_type,
-            group_id=group_id or primary_episode.group_id,
+            group_id=group_id if group_id is not None else primary_episode.group_id,
             fact=edge_data.fact,
             episodes=edge_episode_uuids,
             created_at=utc_now(),
@@ -425,13 +403,13 @@ async def extract_edges(
     return edges, materialized_nodes
 
 
-def _pair_search_filter(edge: EntityEdge) -> SearchFilters:
+def pair_search_filter(edge: EntityEdge) -> SearchFilters:
     """Filter restricting an edge search to the extracted edge's endpoints.
 
     src IN {a, b} AND tgt IN {a, b} covers both orientations in one query.
     The filter can reduce the candidate set before ranking. It also
     admits self-loops on either endpoint when a != b -- callers drop those
-    with _same_pair_edges.
+    with same_pair_edges.
     """
     endpoints = [edge.source_node_uuid, edge.target_node_uuid]
     return SearchFilters(
@@ -440,7 +418,7 @@ def _pair_search_filter(edge: EntityEdge) -> SearchFilters:
     )
 
 
-def _same_pair_edges(extracted_edge: EntityEdge, candidates: list[EntityEdge]) -> list[EntityEdge]:
+def same_pair_edges(extracted_edge: EntityEdge, candidates: list[EntityEdge]) -> list[EntityEdge]:
     """Keep only edges between the extracted edge's endpoints, either
     orientation (drops the self-loops a {a,b}x{a,b} endpoint filter admits)."""
     pair = {
@@ -450,256 +428,397 @@ def _same_pair_edges(extracted_edge: EntityEdge, candidates: list[EntityEdge]) -
     return [edge for edge in candidates if (edge.source_node_uuid, edge.target_node_uuid) in pair]
 
 
-def preserved_attributes_kwargs(preserved: frozenset[str]) -> dict[str, Any]:
-    """Return resolve kwargs for ``preserved``; empty when unset to keep the legacy call shape."""
-    return {'preserved_attributes': preserved} if preserved else {}
+async def gather_edge_candidates(
+    clients: GraphitiClients,
+    edges: list[EntityEdge],
+    *,
+    include_related: bool = True,
+    include_invalidation: bool = True,
+    group_id_filter: bool = False,
+    use_semaphore_gather: bool = True,
+) -> list[tuple[list[EntityEdge], list[EntityEdge]]]:
+    related_edges_lists: list[list[EntityEdge]] = [[] for _ in edges]
+    if include_related:
+        related_searches = [
+            search(
+                clients,
+                edge.fact,
+                group_ids=[edge.group_id],
+                config=EDGE_HYBRID_SEARCH_RRF,
+                search_filter=pair_search_filter(edge),
+                query_vector=edge.fact_embedding,
+            )
+            for edge in edges
+        ]
+        if use_semaphore_gather:
+            related_search_results = list(
+                await semaphore_gather(*related_searches, max_coroutines=clients.max_coroutines)
+            )
+        else:
+            related_search_results = [await result for result in related_searches]
+        related_edges_lists = [
+            [
+                candidate
+                for candidate in same_pair_edges(edge, result.edges)
+                if not group_id_filter or candidate.group_id == edge.group_id
+            ]
+            for edge, result in zip(edges, related_search_results, strict=True)
+        ]
+    invalidation_edges_lists: list[list[EntityEdge]] = (
+        [] if include_invalidation else [[] for _ in edges]
+    )
+    if include_invalidation:
+        invalidation_searches = [
+            search(
+                clients,
+                edge.fact,
+                group_ids=[edge.group_id],
+                config=EDGE_HYBRID_SEARCH_RRF,
+                search_filter=SearchFilters(),
+                query_vector=edge.fact_embedding,
+            )
+            for edge in edges
+        ]
+        if use_semaphore_gather:
+            invalidation_search_results = list(
+                await semaphore_gather(
+                    *invalidation_searches, max_coroutines=clients.max_coroutines
+                )
+            )
+        else:
+            invalidation_search_results = [await result for result in invalidation_searches]
+        for extracted_edge, related_edges, result in zip(
+            edges, related_edges_lists, invalidation_search_results, strict=True
+        ):
+            related_uuids = {edge.uuid for edge in related_edges}
+            invalidation_edges = [edge for edge in result.edges if edge.uuid not in related_uuids]
+            if group_id_filter:
+                invalidation_edges = [
+                    edge for edge in invalidation_edges if edge.group_id == extracted_edge.group_id
+                ]
+            invalidation_edges_lists.append(invalidation_edges)
+
+    return list(zip(related_edges_lists, invalidation_edges_lists, strict=True))
 
 
-def _precomputed_decision_kwargs(decision: EdgeDuplicate | None) -> dict[str, Any]:
-    """Return resolve kwargs for a precomputed batch decision; empty when unset for legacy mocks."""
-    return {'precomputed_decision': decision} if decision is not None else {}
-
-
-def _find_verbatim_related_edge(
+def find_verbatim_related_edge(
     extracted_edge: EntityEdge, related_edges: list[EntityEdge]
 ) -> EntityEdge | None:
-    """Return the first same-direction exact normalized-fact match in ``related_edges``."""
-    normalized_fact = _normalize_string_exact(extracted_edge.fact)
+    """Return the first same-direction edge with the same normalized fact, or None."""
+    normalized_fact = normalize_string_exact(extracted_edge.fact)
     for edge in related_edges:
         if (
             edge.source_node_uuid == extracted_edge.source_node_uuid
             and edge.target_node_uuid == extracted_edge.target_node_uuid
-            and _normalize_string_exact(edge.fact) == normalized_fact
+            and normalize_string_exact(edge.fact) == normalized_fact
         ):
             return edge
     return None
 
 
 def _candidate_cannot_interact_temporally(
-    candidate: EntityEdge,
-    possible_resolved_edges: list[EntityEdge],
+    candidate: EntityEdge, possible_resolved_edges: list[EntityEdge]
 ) -> bool:
-    """True when ``candidate`` provably ended before every possible resolved edge started.
+    """True when ``candidate`` ended before every possible resolved edge started.
 
-    Deterministic temporal prefilter (Menhir #91 item 1.6): if ``candidate.invalid_at <= r.valid_at``
-    (and ``candidate.valid_at`` is absent or ``<= r.valid_at``) for every ``r`` in
-    ``[extracted_edge, *related_edges]``, then ``_contradiction_invalidates(candidate, r)`` is
-    guaranteed False and ``candidate`` cannot expire ``r`` via the newer-candidate check either.
-    Never applied to duplicate candidates (``related_edges``).
+    Then ``_contradiction_invalidates`` is False for every pair (its first clause), and the
+    candidate cannot start after a resolved edge, so it cannot expire one either. Every
+    resolved edge needs a start date: an undated edge may be dated later.
     """
     candidate_invalid_at = ensure_utc(candidate.invalid_at)
     if candidate_invalid_at is None or not possible_resolved_edges:
         return False
     candidate_valid_at = ensure_utc(candidate.valid_at)
-    for resolved_candidate in possible_resolved_edges:
-        resolved_valid_at = ensure_utc(resolved_candidate.valid_at)
-        if resolved_valid_at is None:
-            return False
-        if candidate_invalid_at > resolved_valid_at:
+    for resolved in possible_resolved_edges:
+        resolved_valid_at = ensure_utc(resolved.valid_at)
+        if resolved_valid_at is None or candidate_invalid_at > resolved_valid_at:
             return False
         if candidate_valid_at is not None and candidate_valid_at > resolved_valid_at:
             return False
     return True
 
 
-def _prefilter_invalidation_candidates(
+def prefilter_invalidation_candidates(
     extracted_edge: EntityEdge,
     related_edges: list[EntityEdge],
-    existing_edges: list[EntityEdge],
+    invalidation_edges: list[EntityEdge],
 ) -> list[EntityEdge]:
-    """Drop invalidation candidates whose validity window provably ended before the new fact."""
-    if not existing_edges:
-        return existing_edges
+    """Drop the invalidation candidates that provably cannot interact with the edge.
+
+    The edge resolves to itself or to one of its duplicate candidates, so a candidate is
+    dropped only when it cannot interact with any of them. Duplicate candidates are kept.
+    """
+    if not invalidation_edges:
+        return invalidation_edges
     possible_resolved = [extracted_edge, *related_edges]
-    if any(ensure_utc(edge.valid_at) is None for edge in possible_resolved):
-        return existing_edges
     return [
         candidate
-        for candidate in existing_edges
+        for candidate in invalidation_edges
         if not _candidate_cannot_interact_temporally(candidate, possible_resolved)
     ]
 
 
-def _can_batch_edge_dedupe(clients: GraphitiClients | None) -> bool:
-    """True when batched edge deduplication will not bypass a custom single-edge route or override."""
-    if uses_prompt_routing(clients):
+def _group_provides_own(group: Any, method: str) -> bool:
+    """True when the prompt group has its own ``method``, not the one ABC default."""
+    if isinstance(group, _OverrideGroup):
+        return method in group._overrides or _group_provides_own(group._base, method)
+    if isinstance(group, DedupeEdgesPrompts):
+        if method in vars(group):
+            return True
+        return getattr(type(group), method, None) is not getattr(DedupeEdgesPrompts, method)
+    return callable(getattr(group, method, None))
+
+
+def _resolve_edge_is_default(group: Any) -> bool:
+    """True when the group's ``resolve_edge`` is the built-in one (no override, no subclass)."""
+    if isinstance(group, _OverrideGroup):
+        return 'resolve_edge' not in group._overrides and _resolve_edge_is_default(group._base)
+    return (
+        isinstance(group, DefaultDedupeEdgesPrompts)
+        and 'resolve_edge' not in vars(group)
+        and type(group).resolve_edge is DefaultDedupeEdgesPrompts.resolve_edge
+    )
+
+
+def _can_batch_edge_dedupe(clients: GraphitiClients) -> bool:
+    """True when one batch call may stand in for the per-edge ``resolve_edge`` calls.
+
+    It may not when it would bypass a route, an override or a client of the single-edge
+    prompt, or when the module's resolver functions are replaced.
+    """
+    single_name = 'dedupe_edges.resolve_edge'
+    batch_name = 'dedupe_edges.resolve_edges_batch'
+    runtime = clients.llm_runtime
+    single_model = runtime.resolve_model(single_name)
+    batch_model = runtime.resolve_model(batch_name)
+    if single_model.id != batch_model.id or single_model.transport is not batch_model.transport:
         return False
-    if prompt_library.dedupe_edges.resolve_edge is not _DEFAULT_RESOLVE_EDGE_PROMPT:
+    # A decisions client answers named prompts only, and has none for the batch prompt.
+    if isinstance(single_model.transport.client, DecisionsClientBase):
         return False
+
+    single_replaced = (
+        single_name in single_model.flat_overrides or single_name in runtime.prompt_overrides
+    )
+    batch_replaced = (
+        batch_name in batch_model.flat_overrides or batch_name in runtime.prompt_overrides
+    )
+    if single_replaced and not batch_replaced:
+        return False
+    if not batch_replaced:
+        group = getattr(runtime.library, 'dedupe_edges', None)
+        if not (
+            _group_provides_own(group, 'resolve_edges_batch') or _resolve_edge_is_default(group)
+        ):
+            return False
+        if not callable(getattr(group, 'resolve_edges_batch', None)):
+            return False
+
     return (
         _dedupe_extracted_edge is _ORIGINAL_DEDUPE_EXTRACTED_EDGE
         and decide_edge_against_candidates is _ORIGINAL_DECIDE_EDGE_AGAINST_CANDIDATES
     )
 
 
-def _build_edge_dedupe_request_payload(
+def _edge_dedupe_request(
     request_id: int,
     extracted_edge: EntityEdge,
     related_edges: list[EntityEdge],
-    existing_edges: list[EntityEdge],
+    invalidation_edges: list[EntityEdge],
 ) -> dict[str, Any]:
-    invalidation_idx_offset = len(related_edges)
+    offset = len(related_edges)
     return {
         'request_id': request_id,
         'existing_edges': [{'idx': i, 'fact': edge.fact} for i, edge in enumerate(related_edges)],
         'edge_invalidation_candidates': [
-            {'idx': invalidation_idx_offset + i, 'fact': existing_edge.fact}
-            for i, existing_edge in enumerate(existing_edges)
+            {'idx': offset + i, 'fact': edge.fact} for i, edge in enumerate(invalidation_edges)
         ],
         'new_edge': extracted_edge.fact,
     }
 
 
 def _chunk_edge_dedupe_indices(
-    candidate_indices: list[int],
+    indices: list[int],
     extracted_edges: list[EntityEdge],
     related_edges_lists: list[list[EntityEdge]],
-    edge_invalidation_candidates: list[list[EntityEdge]],
+    invalidation_lists: list[list[EntityEdge]],
     *,
     max_items: int,
     max_chars: int,
 ) -> tuple[list[list[int]], list[int]]:
-    """Pack semantic edge indices into bounded chunks of >=2 items; return (chunks, singles)."""
+    """Pack edge indices into chunks of two or more that fit the limits.
+
+    Returns ``(chunks, singles)``. A single is an edge that does not fit a chunk or is left
+    alone in one; it takes the per-edge call.
+    """
     chunks: list[list[int]] = []
     singles: list[int] = []
     current: list[int] = []
     current_chars = 0
 
-    for edge_idx in candidate_indices:
-        payload = _build_edge_dedupe_request_payload(
-            len(current),
-            extracted_edges[edge_idx],
-            related_edges_lists[edge_idx],
-            edge_invalidation_candidates[edge_idx],
-        )
-        item_chars = len(to_prompt_json(payload))
-        if item_chars > max_chars:
-            singles.append(edge_idx)
-            continue
-        if current and (len(current) >= max_items or current_chars + item_chars > max_chars):
-            if len(current) >= 2:
-                chunks.append(current)
-            else:
-                singles.extend(current)
-            current = [edge_idx]
-            current_chars = item_chars
-        else:
-            current.append(edge_idx)
-            current_chars += item_chars
-
-    if current:
+    def close_current() -> None:
         if len(current) >= 2:
-            chunks.append(current)
+            chunks.append(list(current))
         else:
             singles.extend(current)
 
+    for index in indices:
+        request = _edge_dedupe_request(
+            len(current),
+            extracted_edges[index],
+            related_edges_lists[index],
+            invalidation_lists[index],
+        )
+        item_chars = len(to_prompt_json(request))
+        if item_chars > max_chars:
+            singles.append(index)
+            continue
+        if current and (len(current) >= max_items or current_chars + item_chars > max_chars):
+            close_current()
+            current = [index]
+            current_chars = item_chars
+        else:
+            current.append(index)
+            current_chars += item_chars
+    if current:
+        close_current()
     return chunks, singles
 
 
-async def _resolve_edge_dedupe_batch_chunk(
-    llm_client: LLMClient,
-    chunk_indices: list[int],
+class _BatchAnswerError(Exception):
+    """The batch answer was not a JSON object."""
+
+
+# What a chunk falls back on: output that cannot be parsed or is not a full answer. Anything
+# else (rate limit, quota, auth, transport, an unknown failure) stops the episode, because a
+# per-edge call would meet the same failure.
+_BATCH_FALLBACK_ERRORS = (
+    ValidationError,
+    json.JSONDecodeError,
+    EmptyResponseError,
+    OutputTruncatedError,
+    RefusalError,
+    GraphitiRequestTooLargeError,
+)
+
+
+async def _resolve_edge_dedupe_chunk(
+    clients: GraphitiClients,
+    chunk: list[int],
     extracted_edges: list[EntityEdge],
     related_edges_lists: list[list[EntityEdge]],
-    edge_invalidation_candidates: list[list[EntityEdge]],
-    *,
-    clients: GraphitiClients | None = None,
+    invalidation_lists: list[list[EntityEdge]],
 ) -> dict[int, EdgeDuplicate] | None:
-    """Resolve one bounded chunk of edge dedupe requests in a single LLM call.
+    """Decide one chunk of edges with one model call.
 
-    Returns ``{edge_index: EdgeDuplicate}`` when every request_id 0..len-1 is accounted for
-    exactly once; returns ``None`` on malformed/incomplete output so the caller can fall back
-    to per-edge resolution for only this chunk.
+    Returns ``{edge index: decision}`` when the answer accounts for every request exactly
+    once with every idx in range. Returns None otherwise, and the chunk's edges then take
+    their own calls. Logs carry the exception type and the counts, never fact text.
     """
     requests = [
-        _build_edge_dedupe_request_payload(
-            req_id,
-            extracted_edges[edge_idx],
-            related_edges_lists[edge_idx],
-            edge_invalidation_candidates[edge_idx],
+        _edge_dedupe_request(
+            request_id, extracted_edges[i], related_edges_lists[i], invalidation_lists[i]
         )
-        for req_id, edge_idx in enumerate(chunk_indices)
+        for request_id, i in enumerate(chunk)
     ]
     try:
-        llm_response = await generate_prompt_response(
-            llm_client,
+        response = await generate_prompt_response(
+            clients,
             'dedupe_edges.resolve_edges_batch',
-            prompt_library.dedupe_edges.resolve_edges_batch,
             {'edge_requests': requests},
-            clients=clients,
             response_model=EdgeDuplicateBatch,
             model_size=ModelSize.small,
         )
-    except (RateLimitError, openai.APIError, httpx.HTTPError):
-        # Provider, quota and transport failures would fail every per-edge call the same way;
-        # falling back would multiply the calls against a provider that is already refusing.
-        raise
-    except Exception:
+        if not isinstance(response, dict):
+            raise _BatchAnswerError
+        batch = EdgeDuplicateBatch(**response)
+    except (*_BATCH_FALLBACK_ERRORS, _BatchAnswerError) as error:
         logger.warning(
-            'Batched edge deduplication failed for chunk of %d edges; falling back to per-edge resolution',
-            len(chunk_indices),
-            exc_info=True,
+            'Batched edge dedupe failed (%s) for %d edges; using per-edge calls',
+            type(error).__name__,
+            len(chunk),
         )
         return None
 
-    if not isinstance(llm_response, dict) or not isinstance(
-        llm_response.get('edge_resolutions'), list
-    ):
-        logger.warning(
-            'Batched edge deduplication returned unexpected payload without edge_resolutions; '
-            'falling back to per-edge resolution'
-        )
-        return None
-
-    try:
-        batch = EdgeDuplicateBatch(**llm_response)
-    except Exception:
-        logger.warning(
-            'Batched edge deduplication response failed validation; falling back to per-edge resolution',
-            exc_info=True,
-        )
-        return None
-
-    expected_ids = set(range(len(chunk_indices)))
-    by_req_id: dict[int, EdgeDuplicate] = {}
+    decisions: dict[int, EdgeDuplicate] = {}
     for item in batch.edge_resolutions:
-        if item.request_id not in expected_ids or item.request_id in by_req_id:
+        request_id = item.request_id
+        if not 0 <= request_id < len(chunk) or request_id in decisions:
             logger.warning(
-                'Batched edge deduplication returned invalid or duplicate request_id=%s '
-                '(expected 0..%d); falling back to per-edge resolution',
-                item.request_id,
-                len(chunk_indices) - 1,
+                'Batched edge dedupe answered an unknown or repeated request; '
+                'using per-edge calls for %d edges',
+                len(chunk),
             )
             return None
-        edge_idx = chunk_indices[item.request_id]
-        duplicate_count = len(related_edges_lists[edge_idx])
-        candidate_count = duplicate_count + len(edge_invalidation_candidates[edge_idx])
-        # Every request numbers its facts from 0, so an out-of-range idx is the only visible sign
-        # of an answer attached to the wrong request. Reject the chunk instead of dropping the idx.
+        index = chunk[request_id]
+        duplicate_count = len(related_edges_lists[index])
+        candidate_count = duplicate_count + len(invalidation_lists[index])
+        # Every request numbers its facts from 0, so an idx out of range is the only sign of
+        # an answer given for the wrong request. Reject the chunk instead of dropping the idx.
         if any(not 0 <= idx < duplicate_count for idx in item.duplicate_facts) or any(
             not 0 <= idx < candidate_count for idx in item.contradicted_facts
         ):
             logger.warning(
-                'Batched edge deduplication returned an out-of-range idx for request_id=%s; '
-                'falling back to per-edge resolution',
-                item.request_id,
+                'Batched edge dedupe answered an idx out of range; '
+                'using per-edge calls for %d edges',
+                len(chunk),
             )
             return None
-        by_req_id[item.request_id] = EdgeDuplicate(
-            duplicate_facts=item.duplicate_facts,
-            contradicted_facts=item.contradicted_facts,
+        decisions[request_id] = EdgeDuplicate(
+            duplicate_facts=item.duplicate_facts, contradicted_facts=item.contradicted_facts
         )
-
-    if len(by_req_id) != len(chunk_indices):
+    if len(decisions) != len(chunk):
         logger.warning(
-            'Batched edge deduplication returned %d resolutions for %d requests; '
-            'falling back to per-edge resolution',
-            len(by_req_id),
-            len(chunk_indices),
+            'Batched edge dedupe answered %d of %d requests; using per-edge calls',
+            len(decisions),
+            len(chunk),
         )
         return None
+    return {index: decisions[request_id] for request_id, index in enumerate(chunk)}
 
-    return {edge_idx: by_req_id[req_id] for req_id, edge_idx in enumerate(chunk_indices)}
+
+def _sort_candidates(edges: list[EntityEdge]) -> list[EntityEdge]:
+    """Order candidates by ``(fact, uuid)``: search ranks tie on random uuids."""
+    return sorted(edges, key=lambda edge: (edge.fact, edge.uuid))
+
+
+async def _gather_candidates_for_batching(
+    clients: GraphitiClients, extracted_edges: list[EntityEdge]
+) -> tuple[list[list[EntityEdge]], list[list[EntityEdge]], set[int]]:
+    """Find the candidates of every edge for ``batch_edge_dedupe``.
+
+    Returns ``(related lists, searched invalidation lists, verbatim indices)``. An edge with a
+    verbatim same-direction duplicate takes no invalidation search, because the exact match
+    ends its resolution before any candidate is read. The lists are sorted and the
+    invalidation lists are not yet prefiltered.
+    """
+    related_only = await gather_edge_candidates(
+        clients, extracted_edges, include_invalidation=False
+    )
+    related_lists = [_sort_candidates(related) for related, _ in related_only]
+    verbatim = {
+        i
+        for i, (edge, related) in enumerate(zip(extracted_edges, related_lists, strict=True))
+        if find_verbatim_related_edge(edge, related) is not None
+    }
+    rest = [i for i in range(len(extracted_edges)) if i not in verbatim]
+    searched_lists: list[list[EntityEdge]] = [[] for _ in extracted_edges]
+    if rest:
+        invalidation_only = await gather_edge_candidates(
+            clients, [extracted_edges[i] for i in rest], include_related=False
+        )
+        for i, (_, invalidation) in zip(rest, invalidation_only, strict=True):
+            # `gather_edge_candidates` cannot drop the duplicate candidates itself here.
+            related_uuids = {edge.uuid for edge in related_lists[i]}
+            searched_lists[i] = _sort_candidates(
+                [edge for edge in invalidation if edge.uuid not in related_uuids]
+            )
+    return related_lists, searched_lists, verbatim
+
+
+def precomputed_decision_kwargs(decision: EdgeDuplicate | None) -> dict[str, Any]:
+    """Return resolve kwargs for a precomputed decision; empty when unset, as upstream calls."""
+    return {'precomputed_decision': decision} if decision is not None else {}
 
 
 async def resolve_extracted_edges(
@@ -709,14 +828,15 @@ async def resolve_extracted_edges(
     entities: list[EntityNode],
     edge_types: dict[str, type[BaseModel]],
     edge_type_map: dict[tuple[str, str], list[str]],
-    existing_edges_override: list[EntityEdge] | None = None,
     strict_edge_types: bool = False,
     invalidated_by: dict[str, list[str]] | None = None,
+    trace: 'ResolutionTrace | None' = None,
+    custom_extraction_instructions: str | None = None,
+    *,
+    preserved_attributes: frozenset[str] = frozenset(),
     edge_expiry_hook: EdgeExpiryHook | None = None,
     edge_invalidation_hook: EdgeInvalidationHook | None = None,
-    preserved_attributes: frozenset[str] = frozenset(),
-    trace: 'ResolutionTrace | None' = None,
-    batch_edge_dedupe: bool = True,
+    batch_edge_dedupe: bool = False,
 ) -> tuple[list[EntityEdge], list[EntityEdge], list[EntityEdge]]:
     """Resolve extracted edges against existing graph context.
 
@@ -727,15 +847,24 @@ async def resolve_extracted_edges(
     When `invalidated_by` is given, it is filled with the uuid of every
     invalidated edge mapped to the uuids of the resolved edges that invalidated it.
 
-    ``preserved_attributes`` names caller-owned edge properties that keep their stored
-    values on a resolved duplicate; it is passed to every ``_dedupe_extracted_edge`` call.
-    ``edge_expiry_hook`` (see :mod:`graphiti_core.edge_expiry`) and
-    ``edge_invalidation_hook`` (see :mod:`graphiti_core.edge_invalidation`) are passed to
-    every ``_apply_temporal_invalidation`` call. Copies of one stored edge are reconciled
-    after temporal invalidation (:func:`reconcile_edge_copies`).
+    ``preserved_attributes`` names caller-owned edge properties that keep their stored values
+    when a duplicate's attributes are recomputed (see :func:`_dedupe_extracted_edge`). Copies
+    of one stored edge are merged as the last step (:func:`reconcile_edge_copies`).
+
+    ``edge_expiry_hook`` and ``edge_invalidation_hook`` (see :mod:`graphiti_core.edge_expiry`
+    and :mod:`graphiti_core.edge_invalidation`) are consulted by
+    :func:`apply_temporal_invalidation_with_hooks`; with neither set the call is upstream.
 
     When `trace` is given, it records the candidates that each extracted edge saw and
     one operation for each change that the resolution makes to a stored edge.
+
+    ``batch_edge_dedupe`` (off: upstream searches, prompts and candidate order) changes how the
+    candidates are found and decided. An edge with a verbatim duplicate takes no invalidation
+    search; both candidate lists are sorted by ``(fact, uuid)``; invalidation candidates that
+    provably cannot interact with the edge in time are not sent to the model (the trace still
+    records them); and, when the routes and prompts allow it (:func:`_can_batch_edge_dedupe`),
+    the edges that need the model are decided together in chunked calls. A chunk whose answer
+    is malformed or incomplete falls back to per-edge calls; a provider error is raised.
 
     Returns
     -------
@@ -746,7 +875,6 @@ async def resolve_extracted_edges(
         - new_edges: Only edges that are new to the graph (not duplicates of existing edges)
     """
     driver = clients.driver
-    llm_client = clients.llm_client
     embedder = clients.embedder
 
     # Build entity hash table
@@ -764,7 +892,7 @@ async def resolve_extracted_edges(
     if referenced_node_uuids:
         # Limit the lookup to the edge group.
         edge_group_id = extracted_edges[0].group_id
-        missing_nodes = await EntityNode.get_by_uuids(
+        missing_nodes = await driver.entity_node_ops.get_by_uuids(
             driver, list(referenced_node_uuids), group_id=edge_group_id
         )
         if trace is not None:
@@ -785,6 +913,32 @@ async def resolve_extracted_edges(
         extracted_edges, edge_types_lst, edge_type_map, strict_edge_types
     )
 
+    if extracted_edges:
+        await classify_edge_subtypes(
+            clients,
+            extracted_edges,
+            episode,
+            uuid_entity_map,
+            edge_types,
+            edge_type_map,
+            custom_extraction_instructions,
+        )
+        edge_types_lst = []
+        signed_edge_types = {name for names in edge_type_map.values() for name in names}
+        for edge in extracted_edges:
+            matching_types = _edge_types_for_endpoints(
+                edge, uuid_entity_map, edge_types, edge_type_map
+            )
+            if edge.name in edge_types:
+                matching_types[edge.name] = edge_types[edge.name]
+            # Include stored subtype schemas so edge deduplication keeps subtype attributes.
+            for candidate_name, candidate_model in edge_types.items():
+                if is_strict_ancestor(edge.name, candidate_name, edge_types) and (
+                    candidate_name not in signed_edge_types or candidate_name in matching_types
+                ):
+                    matching_types[candidate_name] = candidate_model
+            edge_types_lst.append(matching_types)
+
     # Fast path: deduplicate same-direction and same-type reverse-direction matches
     seen: dict[tuple[str, str, str], EntityEdge] = {}
     deduplicated_edges: list[EntityEdge] = []
@@ -800,173 +954,56 @@ async def resolve_extracted_edges(
     extracted_edges = deduplicated_edges
     edge_types_lst = deduplicated_edge_types
 
-    # Fast path (item 1.7): if an override edge already matches (src, tgt, normalized_fact, group),
-    # skip both hybrid search fan-outs for that edge.
-    override_by_pair: dict[tuple[str, str], list[EntityEdge]] = {}
-    if existing_edges_override:
-        for edge in existing_edges_override:
-            pair = (edge.source_node_uuid, edge.target_node_uuid)
-            override_by_pair.setdefault(pair, []).append(edge)
+    await create_entity_edge_embeddings(embedder, extracted_edges)
 
-    override_exact_matches: dict[int, EntityEdge] = {}
-    if override_by_pair:
-        for i, extracted_edge in enumerate(extracted_edges):
-            pair = (extracted_edge.source_node_uuid, extracted_edge.target_node_uuid)
-            same_group_overrides = [
-                edge
-                for edge in override_by_pair.get(pair, [])
-                if edge.group_id == extracted_edge.group_id
-            ]
-            exact_hit = _find_verbatim_related_edge(extracted_edge, same_group_overrides)
-            if exact_hit is not None:
-                override_exact_matches[i] = exact_hit
-
-    edges_needing_pair_search = [
-        i for i in range(len(extracted_edges)) if i not in override_exact_matches
-    ]
-    if edges_needing_pair_search:
-        await create_entity_edge_embeddings(
-            embedder, [extracted_edges[i] for i in edges_needing_pair_search]
+    # With the option off the two lists below are upstream's and `searched_candidates` is the
+    # same list as `edge_invalidation_candidates`.
+    verbatim_indices: set[int] = set()
+    if batch_edge_dedupe:
+        (
+            related_edges_lists,
+            searched_candidates,
+            verbatim_indices,
+        ) = await _gather_candidates_for_batching(clients, extracted_edges)
+        edge_invalidation_candidates = searched_candidates
+    else:
+        edge_candidates = await gather_edge_candidates(
+            clients,
+            extracted_edges,
         )
-
-    # Duplicate candidates have the same endpoints in either direction.
-    # Prefiltering the search by endpoints limits the search work. The post-filter
-    # removes self-loops and protects against indexes that return unrelated edges.
-    # Reuse each computed fact embedding to avoid another embedder request.
-    pair_search_results: list[SearchResults] = (
-        list(
-            await semaphore_gather(
-                *[
-                    search(
-                        clients,
-                        extracted_edges[i].fact,
-                        group_ids=[extracted_edges[i].group_id],
-                        config=EDGE_HYBRID_SEARCH_RRF,
-                        search_filter=_pair_search_filter(extracted_edges[i]),
-                        query_vector=extracted_edges[i].fact_embedding,
-                    )
-                    for i in edges_needing_pair_search
-                ],
-                max_coroutines=getattr(clients, 'max_coroutines', None),
-            )
-        )
-        if edges_needing_pair_search
-        else []
-    )
-    pair_results_by_idx = dict(zip(edges_needing_pair_search, pair_search_results, strict=True))
-
-    related_edges_lists: list[list[EntityEdge]] = []
-    for i, extracted_edge in enumerate(extracted_edges):
-        if i in override_exact_matches:
-            related_edges_lists.append([override_exact_matches[i]])
-        else:
-            related_edges_lists.append(
-                [
-                    candidate
-                    for candidate in _same_pair_edges(
-                        extracted_edge, pair_results_by_idx[i].edges
-                    )
-                ]
-            )
-
-    if override_by_pair:
-        for i, (extracted_edge, related_edges) in enumerate(
-            zip(extracted_edges, related_edges_lists, strict=True)
-        ):
-            if i in override_exact_matches:
-                continue
-            pair = (extracted_edge.source_node_uuid, extracted_edge.target_node_uuid)
-            existing_uuids = {edge.uuid for edge in related_edges}
-            for edge in override_by_pair.get(pair, []):
-                if edge.group_id == extracted_edge.group_id and edge.uuid not in existing_uuids:
-                    related_edges.append(edge)
-                    existing_uuids.add(edge.uuid)
-
-    # Item 1.7: edges that already match a stored edge verbatim in related_edges take the
-    # exact-fact fast path in _dedupe_extracted_edge and never consume invalidation candidates,
-    # so skip the unfiltered global hybrid search fan-out for them.
-    verbatim_match_indices = {
-        i
-        for i, (extracted_edge, related_edges) in enumerate(
-            zip(extracted_edges, related_edges_lists, strict=True)
-        )
-        if _find_verbatim_related_edge(extracted_edge, related_edges) is not None
-    }
-    edges_needing_invalidation_search = [
-        i for i in range(len(extracted_edges)) if i not in verbatim_match_indices
-    ]
-
-    invalidation_search_results: list[SearchResults] = (
-        list(
-            await semaphore_gather(
-                *[
-                    search(
-                        clients,
-                        extracted_edges[i].fact,
-                        group_ids=[extracted_edges[i].group_id],
-                        config=EDGE_HYBRID_SEARCH_RRF,
-                        search_filter=SearchFilters(),
-                        query_vector=extracted_edges[i].fact_embedding,
-                    )
-                    for i in edges_needing_invalidation_search
-                ],
-                max_coroutines=getattr(clients, 'max_coroutines', None),
-            )
-        )
-        if edges_needing_invalidation_search
-        else []
-    )
-    invalidation_results_by_idx = dict(
-        zip(edges_needing_invalidation_search, invalidation_search_results, strict=True)
-    )
-
-    resolver_kwargs = {'clients': clients} if uses_prompt_routing(clients) else {}
-    edge_invalidation_candidates: list[list[EntityEdge]] = []
-    # Before the 1.6 prefilter. The trace records these: a dropped candidate was considered, so
-    # commit repair must not decide it again.
-    searched_invalidation_candidates: list[list[EntityEdge]] = []
-    prefilter_emptied: set[int] = set()
-    for i, (extracted_edge, related_edges) in enumerate(
-        zip(extracted_edges, related_edges_lists, strict=True)
-    ):
-        invalidation_result = invalidation_results_by_idx.get(i)
-        if invalidation_result is None:
-            edge_invalidation_candidates.append([])
-            searched_invalidation_candidates.append([])
-            continue
-        related_uuids = {edge.uuid for edge in related_edges}
-        deduplicated = [
-            edge for edge in invalidation_result.edges if edge.uuid not in related_uuids
-        ]
-        # Item 1.6: drop invalidation candidates provably ended before the new edge starts.
-        filtered = _prefilter_invalidation_candidates(
-            extracted_edge, related_edges, deduplicated
-        )
-        if deduplicated and not filtered and not related_edges:
-            prefilter_emptied.add(i)
-        edge_invalidation_candidates.append(filtered)
-        searched_invalidation_candidates.append(deduplicated)
+        related_edges_lists = [related for related, _ in edge_candidates]
+        edge_invalidation_candidates = [invalidation for _, invalidation in edge_candidates]
+        searched_candidates = edge_invalidation_candidates
 
     logger.debug(
         f'Related edges: {[e.uuid for edges_lst in related_edges_lists for e in edges_lst]}'
     )
 
     # A resolved-attributes mark must come from this resolution, not from an earlier one that
-    # handed back the same object. This covers reuse across successive calls only: concurrent
-    # calls (add_episode_bulk episodes) that share one candidate object can clear each other's
-    # marks, so the bulk path assumes searches return fresh objects, as the drivers here do.
-    # Resetting the extracted edges is defensive; they are new objects in every caller here.
+    # handed back the same object. The lists searched cover the candidates a prefilter drops.
     for edge in extracted_edges:
         edge._attributes_resolved = False
-    for candidates in (*related_edges_lists, *edge_invalidation_candidates):
+    for candidates in (*related_edges_lists, *searched_candidates):
         for edge in candidates:
             edge._attributes_resolved = False
+
+    # The prefilter runs after the marks are reset and after the trace has the full lists.
+    prefilter_emptied: set[int] = set()
+    if batch_edge_dedupe:
+        edge_invalidation_candidates = []
+        for i, (extracted_edge, related_edges, searched) in enumerate(
+            zip(extracted_edges, related_edges_lists, searched_candidates, strict=True)
+        ):
+            kept = prefilter_invalidation_candidates(extracted_edge, related_edges, searched)
+            if searched and not kept and not related_edges:
+                prefilter_emptied.add(i)
+            edge_invalidation_candidates.append(kept)
 
     watched_edges: list[EntityEdge] = []
     if trace is not None:
         extracted_uuids = {edge.uuid for edge in extracted_edges}
         for extracted_edge, related_edges, existing_edges in zip(
-            extracted_edges, related_edges_lists, searched_invalidation_candidates, strict=True
+            extracted_edges, related_edges_lists, searched_candidates, strict=True
         ):
             trace.record_edge_candidates(extracted_edge.uuid, related_edges, existing_edges)
             # An edge is a stored record when the call did not extract it.
@@ -977,69 +1014,68 @@ async def resolve_extracted_edges(
             )
         trace.watch_stored_edges(watched_edges)
 
-    # Phase 3 (Menhir #91 Path B): batch semantic edge dedupe judgments into bounded multi-edge
-    # calls, then feed validated decisions through the existing deterministic per-edge application.
     precomputed_decisions: dict[int, EdgeDuplicate] = {}
-    if batch_edge_dedupe and _can_batch_edge_dedupe(clients):
+    if batch_edge_dedupe:
         semantic_indices = [
             i
             for i, (related_edges, existing_edges) in enumerate(
                 zip(related_edges_lists, edge_invalidation_candidates, strict=True)
             )
-            if i not in verbatim_match_indices and (related_edges or existing_edges)
+            if i not in verbatim_indices and (related_edges or existing_edges)
         ]
-        if len(semantic_indices) >= 2:
-            # A chunk over the request guard's ceiling raises GraphitiRequestTooLargeError before
-            # sending and falls back per-edge.
-            char_limit = EDGE_DEDUP_BATCH_MAX_CHARS
+        if len(semantic_indices) >= 2 and _can_batch_edge_dedupe(clients):
             chunks, _singles = _chunk_edge_dedupe_indices(
                 semantic_indices,
                 extracted_edges,
                 related_edges_lists,
                 edge_invalidation_candidates,
                 max_items=EDGE_DEDUP_BATCH_MAX_ITEMS,
-                max_chars=char_limit,
+                max_chars=EDGE_DEDUP_BATCH_MAX_CHARS,
             )
             if chunks:
                 chunk_results = await semaphore_gather(
                     *[
-                        _resolve_edge_dedupe_batch_chunk(
-                            llm_client,
+                        _resolve_edge_dedupe_chunk(
+                            clients,
                             chunk,
                             extracted_edges,
                             related_edges_lists,
                             edge_invalidation_candidates,
-                            **resolver_kwargs,
                         )
                         for chunk in chunks
                     ],
                     max_coroutines=getattr(clients, 'max_coroutines', None),
                 )
-                for result_map in chunk_results:
-                    if result_map is not None:
-                        precomputed_decisions.update(result_map)
-
-    # The prefilter emptied these edges' candidates and no candidate can be a duplicate or be
-    # contradicted, so "no duplicate, no contradiction" is the decision. It keeps the edge on the
-    # decision path so own-end expiry and edge_expiry_hook still run (see _dedupe_extracted_edge).
-    for i in prefilter_emptied:
-        precomputed_decisions.setdefault(i, EdgeDuplicate(duplicate_facts=[], contradicted_facts=[]))
+                for chunk_decisions in chunk_results:
+                    if chunk_decisions is not None:
+                        precomputed_decisions.update(chunk_decisions)
+        # The prefilter left nothing to compare against, so the decision is "no duplicate and
+        # no contradiction". Keeping the edge on the decision path (not the zero-candidate
+        # return) keeps own-end expiry and edge_expiry_hook, as the model's empty answer would.
+        for i in prefilter_emptied:
+            precomputed_decisions.setdefault(
+                i, EdgeDuplicate(duplicate_facts=[], contradicted_facts=[])
+            )
 
     dedupe_results: list[tuple[EntityEdge, list[EntityEdge], list[EntityEdge] | None]] = list(
         await semaphore_gather(
             *[
                 _dedupe_extracted_edge(
-                    llm_client,
                     extracted_edge,
                     related_edges,
                     existing_edges,
                     episode,
                     extracted_edge_types,
-                    **resolver_kwargs,
+                    clients=clients,
                     **preserved_attributes_kwargs(preserved_attributes),
-                    **_precomputed_decision_kwargs(precomputed_decisions.get(i)),
+                    **precomputed_decision_kwargs(precomputed_decisions.get(i)),
                 )
-                for i, (extracted_edge, related_edges, existing_edges, extracted_edge_types) in enumerate(
+                for i, (
+                    extracted_edge,
+                    related_edges,
+                    existing_edges,
+                    extracted_edge_types,
+                ) in enumerate(
                     zip(
                         extracted_edges,
                         related_edges_lists,
@@ -1069,13 +1105,14 @@ async def resolve_extracted_edges(
     logger.debug(f'Resolved edges: {[e.uuid for e in resolved_edges]}')
     logger.debug(f'New edges (non-duplicates): {[e.uuid for e in new_edges]}')
 
+    # Sequential: a hook may await, and the edges are shared objects.
     for extracted_edge, (resolved_edge, _duplicates, candidates) in zip(
         extracted_edges, dedupe_results, strict=True
     ):
         if candidates is None:
             continue
         had_end_date = resolved_edge.invalid_at is not None
-        invalidated = await _apply_temporal_invalidation(
+        invalidated = await apply_temporal_invalidation_with_hooks(
             resolved_edge,
             candidates,
             extracted_edge,
@@ -1092,10 +1129,6 @@ async def resolve_extracted_edges(
             for edge in invalidated:
                 invalidated_by.setdefault(edge.uuid, []).append(resolved_edge.uuid)
 
-    # Archolith fork: copies of one stored edge take one merged state, after every mention's
-    # temporal invalidation, so a supersession found by any mention survives every save order.
-    reconcile_edge_copies(resolved_edges, invalidated_edges)
-
     await semaphore_gather(
         create_entity_edge_embeddings(embedder, resolved_edges),
         create_entity_edge_embeddings(embedder, invalidated_edges),
@@ -1104,6 +1137,10 @@ async def resolve_extracted_edges(
 
     if trace is not None:
         trace.collect_edge_operations(watched_edges)
+
+    # Copies of one stored edge take one merged state. Last, so the trace operations above keep
+    # their own merge rules and the saved rows agree whatever order they are written in.
+    reconcile_edge_copies(resolved_edges, invalidated_edges)
 
     return resolved_edges, invalidated_edges, new_edges
 
@@ -1120,7 +1157,7 @@ def find_exact_duplicate_edge(
     key = (
         edge.source_node_uuid,
         edge.target_node_uuid,
-        _normalize_string_exact(edge.fact),
+        normalize_string_exact(edge.fact),
     )
     if key in seen:
         return seen[key]
@@ -1128,7 +1165,7 @@ def find_exact_duplicate_edge(
     reverse_key = (
         edge.target_node_uuid,
         edge.source_node_uuid,
-        _normalize_string_exact(edge.fact),
+        normalize_string_exact(edge.fact),
     )
     reverse_edge = seen.get(reverse_key)
     if reverse_edge is not None and reverse_edge.name == edge.name:
@@ -1147,8 +1184,12 @@ def _edge_types_for_endpoints(
     """Return the custom edge types whose signature matches the edge's endpoint labels."""
     source_node = uuid_entity_map.get(extracted_edge.source_node_uuid)
     target_node = uuid_entity_map.get(extracted_edge.target_node_uuid)
-    source_node_labels = source_node.labels + ['Entity'] if source_node is not None else ['Entity']
-    target_node_labels = target_node.labels + ['Entity'] if target_node is not None else ['Entity']
+    source_node_labels = (
+        sorted(source_node.labels) + ['Entity'] if source_node is not None else ['Entity']
+    )
+    target_node_labels = (
+        sorted(target_node.labels) + ['Entity'] if target_node is not None else ['Entity']
+    )
 
     matching_edge_types: dict[str, type[BaseModel]] = {}
     for source_label in source_node_labels:
@@ -1204,132 +1245,62 @@ def enforce_edge_type_signatures(
     return kept_edges, kept_edge_types
 
 
-def _earliest(values: list[datetime | None]) -> datetime | None:
-    earliest: datetime | None = None
-    earliest_utc: datetime | None = None
-    for value in values:
-        value_utc = ensure_utc(value)
-        if value_utc is not None and (earliest_utc is None or value_utc < earliest_utc):
-            earliest, earliest_utc = value, value_utc
-    return earliest
-
-
-def _copy_identity(edge: EntityEdge) -> tuple:
-    return edge.group_id, edge.source_node_uuid, edge.target_node_uuid, edge.fact
-
-
-def reconcile_edge_copies(
-    resolved_edges: list[EntityEdge], invalidated_edges: list[EntityEdge]
-) -> None:
-    """Give every copy of the same stored edge one merged state, in place.
-
-    Mentions resolve in parallel, each against its own fetched copy of a stored edge, and the
-    save is a full replace per row, so the last copy saved would win. One copy can be expired
-    by a contradiction while another stays live. Every copy instead takes the earliest
-    ``expired_at``, the earliest ``invalid_at`` (resolution only ever moves it earlier, so two
-    copies that differ always differ by a truncation) and the union of ``episodes``, so any
-    supersession found by one mention survives in any save order. ``attributes`` come from the
-    last copy whose attributes resolution recomputed or cleared (list order; across a bulk
-    batch, the episode later in the caller's list, not by date). A copy returned by the
-    exact-fact fast path, or passed only as an invalidation candidate, is never the source,
-    so its fetched attributes never override a recomputed copy; it takes the recomputed ones
-    like every other copy. When no copy was recomputed, attributes are left as they are.
-
-    Copies always agree on group, endpoints and fact. A uuid group that does not is not copies
-    of one edge; it is left untouched and logged.
-    """
-    copies: dict[str, list[EntityEdge]] = {}
-    for edge in (*resolved_edges, *invalidated_edges):
-        copies.setdefault(edge.uuid, []).append(edge)
-    for uuid, edges in copies.items():
-        if len(edges) < 2:
-            continue
-        if len({_copy_identity(edge) for edge in edges}) > 1:
-            logger.warning('Edges sharing uuid %s are not copies of one edge; not reconciled', uuid)
-            continue
-        expired_at = _earliest([edge.expired_at for edge in edges])
-        invalid_at = _earliest([edge.invalid_at for edge in edges])
-        episodes: list[str] = []
-        for edge in edges:
-            for episode_uuid in edge.episodes:
-                if episode_uuid not in episodes:
-                    episodes.append(episode_uuid)
-        recomputed = [edge for edge in edges if edge._attributes_resolved]
-        attributes = recomputed[-1].attributes if recomputed else None
-        for edge in edges:
-            edge.expired_at = expired_at
-            edge.invalid_at = invalid_at
-            edge.episodes = list(episodes)
-            if attributes is not None:
-                edge.attributes = dict(attributes)
-
-
-def _apply_update_to_own_copy(resolved_edge: EntityEdge, update: EntityEdge) -> None:
-    """Archolith fork: an update by uuid wins over its own stored copy chosen as its duplicate.
-
-    add_triplet with an existing uuid: dedupe may resolve the update to that edge's stored copy,
-    which kept the stored fact and dropped the update. The update's fact, name and attributes win.
-    The validity window is one value: an update that sets either end replaces both (as on the
-    non-duplicate path), else the stored window stays; mixing them could end it before it starts.
-    The stored copy keeps created_at, expiry and the merged episodes.
-    """
-    if resolved_edge is update or resolved_edge.uuid != update.uuid:
-        return
-    resolved_edge.fact = update.fact
-    resolved_edge.name = update.name
-    resolved_edge.fact_embedding = update.fact_embedding
-    if update.valid_at is not None or update.invalid_at is not None:
-        resolved_edge.valid_at = update.valid_at
-        resolved_edge.invalid_at = update.invalid_at
-    if update.reference_time is not None:
-        resolved_edge.reference_time = update.reference_time
-    resolved_edge.attributes = {**(resolved_edge.attributes or {}), **(update.attributes or {})}
-
-
-def _contradiction_invalidates(edge: EntityEdge, resolved_edge: EntityEdge) -> bool:
-    """True when ``resolved_edge`` invalidates ``edge`` (the mutating branch below)."""
-    # (Edge invalid before new edge becomes valid) or (new edge invalid before edge becomes valid)
-    edge_invalid_at_utc = ensure_utc(edge.invalid_at)
-    resolved_edge_valid_at_utc = ensure_utc(resolved_edge.valid_at)
-    edge_valid_at_utc = ensure_utc(edge.valid_at)
-    resolved_edge_invalid_at_utc = ensure_utc(resolved_edge.invalid_at)
-
-    if (
-        edge_invalid_at_utc is not None
-        and resolved_edge_valid_at_utc is not None
-        and edge_invalid_at_utc <= resolved_edge_valid_at_utc
-    ) or (
-        edge_valid_at_utc is not None
-        and resolved_edge_invalid_at_utc is not None
-        and resolved_edge_invalid_at_utc <= edge_valid_at_utc
-    ):
-        return False
-    return (
-        edge_valid_at_utc is not None
-        and resolved_edge_valid_at_utc is not None
-        and edge_valid_at_utc < resolved_edge_valid_at_utc
-    )
-
-
-async def _apply_temporal_invalidation(
+def apply_temporal_invalidation(
     resolved_edge: EntityEdge,
     invalidation_candidates: list[EntityEdge],
-    extracted_edge: EntityEdge,
-    episode: EpisodicNode | None,
-    edge_expiry_hook: EdgeExpiryHook | None = None,
-    edge_invalidation_hook: EdgeInvalidationHook | None = None,
 ) -> list[EntityEdge]:
     """Expire the resolved edge and any candidate it contradicts.
 
     Every check here compares dates, so the caller must have dated the edge first.
     Returns the candidate edges this edge invalidated.
-
-    Archolith fork: ``extracted_edge`` is the mention ``resolved_edge`` was resolved from
-    (the same object when the edge is new). ``edge_expiry_hook`` may declare the edge's own
-    ``invalid_at`` a world-time end (:mod:`graphiti_core.edge_expiry`) and
-    ``edge_invalidation_hook`` may veto each expiry or invalidation
-    (:mod:`graphiti_core.edge_invalidation`). With neither hook this is upstream behavior.
     """
+    now = utc_now()
+
+    # The edge arrived with an end date, so it is already historical.
+    if resolved_edge.invalid_at and not resolved_edge.expired_at:
+        resolved_edge.expired_at = now
+
+    # A candidate that starts later supersedes this edge, so expire this one instead.
+    if resolved_edge.expired_at is None:
+        invalidation_candidates.sort(key=lambda c: (c.valid_at is None, ensure_utc(c.valid_at)))
+        for candidate in invalidation_candidates:
+            candidate_valid_at_utc = ensure_utc(candidate.valid_at)
+            resolved_edge_valid_at_utc = ensure_utc(resolved_edge.valid_at)
+            if (
+                candidate_valid_at_utc is not None
+                and resolved_edge_valid_at_utc is not None
+                and candidate_valid_at_utc > resolved_edge_valid_at_utc
+            ):
+                resolved_edge.invalid_at = candidate.valid_at
+                resolved_edge.expired_at = now
+                break
+
+    return resolve_edge_contradictions(resolved_edge, invalidation_candidates)
+
+
+async def apply_temporal_invalidation_with_hooks(
+    resolved_edge: EntityEdge,
+    invalidation_candidates: list[EntityEdge],
+    extracted_edge: EntityEdge,
+    episode: EpisodicNode | None,
+    *,
+    edge_expiry_hook: EdgeExpiryHook | None = None,
+    edge_invalidation_hook: EdgeInvalidationHook | None = None,
+) -> list[EntityEdge]:
+    """Like :func:`apply_temporal_invalidation`, with the two hooks consulted.
+
+    ``extracted_edge`` is the mention ``resolved_edge`` was resolved from (the same object
+    when the edge is new). ``edge_expiry_hook`` may declare the edge's own ``invalid_at`` a
+    world-time end (:mod:`graphiti_core.edge_expiry`); ``edge_invalidation_hook`` may veto
+    each expiry or invalidation (:mod:`graphiti_core.edge_invalidation`). With neither hook
+    the synchronous function runs, so it alone owns the upstream rules.
+
+    A hook may run arbitrary code and the edges are shared objects, so each write after an
+    await re-checks the edge and keeps an existing expiry and the earlier ``invalid_at``.
+    """
+    if edge_expiry_hook is None and edge_invalidation_hook is None:
+        return apply_temporal_invalidation(resolved_edge, invalidation_candidates)
+
     now = utc_now()
 
     # One answer per (reason, target, cause) pair in this call; the LLM may repeat an index.
@@ -1359,9 +1330,9 @@ async def _apply_temporal_invalidation(
     # The edge's own end: upstream expires it; a hook may say it is a world-time end.
     world_end_utc: datetime | None = None
     if resolved_edge.invalid_at and not resolved_edge.expired_at:
-        decision = EdgeExpiryDecision.EXPIRE
+        expiry_decision = EdgeExpiryDecision.EXPIRE
         if edge_expiry_hook is not None:
-            decision = evaluate_edge_expiry_decision(
+            expiry_decision = evaluate_edge_expiry_decision(
                 await edge_expiry_hook.decide_edge_expiry(
                     EdgeExpiryContext(
                         extracted_edge=extracted_edge,
@@ -1377,7 +1348,7 @@ async def _apply_temporal_invalidation(
         has_window = own_start_utc is None or (
             own_end_utc is not None and own_end_utc > own_start_utc
         )
-        if decision is EdgeExpiryDecision.WORLD_END and has_window:
+        if expiry_decision is EdgeExpiryDecision.WORLD_END and has_window:
             world_end_utc = own_end_utc
         elif (
             has_window
@@ -1388,14 +1359,13 @@ async def _apply_temporal_invalidation(
             )
         ):
             # Vetoed: the stored edge stays live and its own end bounds it like a world-time
-            # end, so path 2 below can only move invalid_at earlier, never later.
+            # end, so the newer-candidate step can only move invalid_at earlier, never later.
             world_end_utc = own_end_utc
-        elif edge_invalidation_hook is None or resolved_edge.expired_at is None:
-            # With a hook, re-checked: its awaits can yield to a concurrent resolution of this
-            # shared edge (bulk pass 1), whose expiry is kept. No hook: upstream, unchanged.
+        elif resolved_edge.expired_at is None:
+            # Re-checked: the awaits above can yield to another task that shares this edge.
             resolved_edge.expired_at = now
 
-    # Determine if the new_edge needs to be expired
+    # A candidate that starts later supersedes this edge, so expire this one instead.
     if resolved_edge.expired_at is None:
         invalidation_candidates.sort(key=lambda c: (c.valid_at is None, ensure_utc(c.valid_at)))
         resolved_edge_valid_at_utc = ensure_utc(resolved_edge.valid_at)
@@ -1414,7 +1384,7 @@ async def _apply_temporal_invalidation(
                         resolved_edge, candidate, EdgeInvalidationReason.NEWER_CANDIDATE
                     ):
                         continue
-                    # The await may have let a concurrent resolution end this shared edge.
+                    # The await may have let another task end this shared edge.
                     if resolved_edge.expired_at is not None:
                         break
                     resolved_edge.expired_at = now
@@ -1425,35 +1395,54 @@ async def _apply_temporal_invalidation(
                     resolved_edge, candidate, EdgeInvalidationReason.NEWER_CANDIDATE
                 ):
                     continue
-                # The await may have let a concurrent resolution end this shared edge. Keep the
-                # earlier end: never later than either sequential (no-hook) order would leave it.
+                # The await may have let another task end this shared edge. Keep the earlier
+                # end: never later than either sequential (no-hook) order would leave it.
                 if resolved_edge.expired_at is not None:
                     current_end_utc = ensure_utc(resolved_edge.invalid_at)
                     if current_end_utc is None or candidate_valid_at_utc < current_end_utc:
                         resolved_edge.invalid_at = candidate.valid_at
                     break
-                # Expire new edge since we have information about more recent events
                 resolved_edge.invalid_at = candidate.valid_at
                 resolved_edge.expired_at = now
                 break
 
-    # Determine which contradictory edges need to be expired
+    # Only pairs the hook allowed are passed on; resolve_edge_contradictions re-checks the
+    # predicate, so a candidate whose dates changed during an await is skipped, not ended.
+    # The cause is the new mention (extracted_edge), never a stored duplicate it matched.
     contradiction_candidates = invalidation_candidates
     if edge_invalidation_hook is not None:
-        # Only pairs the hook allowed are passed on; resolve_edge_contradictions re-checks the
-        # predicate, so a candidate whose dates changed during an await is skipped, not ended.
-        # The cause is the new mention (extracted_edge), never a stored duplicate it matched.
         contradiction_candidates = []
         for candidate in invalidation_candidates:
             if _contradiction_invalidates(candidate, resolved_edge) and await invalidation_allowed(
                 candidate, extracted_edge, EdgeInvalidationReason.CONTRADICTION
             ):
                 contradiction_candidates.append(candidate)
-    invalidated_edges: list[EntityEdge] = resolve_edge_contradictions(
-        resolved_edge, contradiction_candidates
-    )
+    return resolve_edge_contradictions(resolved_edge, contradiction_candidates)
 
-    return invalidated_edges
+
+def _contradiction_invalidates(edge: EntityEdge, resolved_edge: EntityEdge) -> bool:
+    """True when ``resolved_edge`` invalidates ``edge`` (the mutating branch below)."""
+    # (Edge invalid before new edge becomes valid) or (new edge invalid before edge becomes valid)
+    edge_invalid_at_utc = ensure_utc(edge.invalid_at)
+    resolved_edge_valid_at_utc = ensure_utc(resolved_edge.valid_at)
+    edge_valid_at_utc = ensure_utc(edge.valid_at)
+    resolved_edge_invalid_at_utc = ensure_utc(resolved_edge.invalid_at)
+
+    if (
+        edge_invalid_at_utc is not None
+        and resolved_edge_valid_at_utc is not None
+        and edge_invalid_at_utc <= resolved_edge_valid_at_utc
+    ) or (
+        edge_valid_at_utc is not None
+        and resolved_edge_invalid_at_utc is not None
+        and resolved_edge_invalid_at_utc <= edge_valid_at_utc
+    ):
+        return False
+    return (
+        edge_valid_at_utc is not None
+        and resolved_edge_valid_at_utc is not None
+        and edge_valid_at_utc < resolved_edge_valid_at_utc
+    )
 
 
 def resolve_edge_contradictions(
@@ -1475,18 +1464,16 @@ def resolve_edge_contradictions(
 
 
 async def _extract_edge_timestamps(
-    llm_client: LLMClient,
     edge: EntityEdge,
     episode: EpisodicNode | None,
     *,
-    clients: GraphitiClients | None = None,
+    clients: GraphitiClients,
 ) -> None:
     """Extract valid_at / invalid_at timestamps for an edge via a lightweight LLM call.
 
     Modifies the edge in place. Skips if the edge already has timestamps set
     (e.g., from the extraction prompt in the separate-extraction path) or if
     no reference time is available.
-    clients: optional bundle that selects prompt overrides and model routes.
     """
     if edge.valid_at is not None or edge.invalid_at is not None:
         return
@@ -1503,11 +1490,9 @@ async def _extract_edge_timestamps(
     }
     try:
         llm_response = await generate_prompt_response(
-            llm_client,
+            clients,
             'extract_edges.extract_timestamps',
-            prompt_library.extract_edges.extract_timestamps,
             context,
-            clients=clients,
             response_model=EdgeTimestamps,
             model_size=ModelSize.small,
         )
@@ -1522,39 +1507,39 @@ async def _extract_edge_timestamps(
         logger.warning('Failed to extract timestamps for edge %s', edge.uuid, exc_info=True)
 
 
+def preserved_attributes_kwargs(preserved: frozenset[str]) -> dict[str, Any]:
+    """Return resolve kwargs for ``preserved``; empty when unset so the call matches upstream."""
+    return {'preserved_attributes': preserved} if preserved else {}
+
+
 async def resolve_extracted_edge(
-    llm_client: LLMClient,
+    clients: GraphitiClients,
     extracted_edge: EntityEdge,
     related_edges: list[EntityEdge],
     existing_edges: list[EntityEdge],
     episode: EpisodicNode,
     edge_type_candidates: dict[str, type[BaseModel]] | None = None,
+    *,
+    preserved_attributes: frozenset[str] = frozenset(),
     edge_expiry_hook: EdgeExpiryHook | None = None,
     edge_invalidation_hook: EdgeInvalidationHook | None = None,
-    preserved_attributes: frozenset[str] = frozenset(),
-    *,
-    clients: GraphitiClients | None = None,
 ) -> tuple[EntityEdge, list[EntityEdge], list[EntityEdge]]:
     """Fully resolve one edge on its own: dedupe it, date it, then apply contradictions.
 
     This wrapper resolves one edge and applies its temporal contradictions.
-    ``preserved_attributes`` is passed to :func:`_dedupe_extracted_edge`;
-    ``edge_expiry_hook`` and ``edge_invalidation_hook`` to
-    :func:`_apply_temporal_invalidation`. When absent, upstream behavior.
     """
     resolved_edge, duplicate_edges, candidates = await _dedupe_extracted_edge(
-        llm_client,
         extracted_edge,
         related_edges,
         existing_edges,
         episode,
         edge_type_candidates,
-        **preserved_attributes_kwargs(preserved_attributes),
         clients=clients,
+        **preserved_attributes_kwargs(preserved_attributes),
     )
     if candidates is None:
         return resolved_edge, [], duplicate_edges
-    invalidated_edges = await _apply_temporal_invalidation(
+    invalidated_edges = await apply_temporal_invalidation_with_hooks(
         resolved_edge,
         candidates,
         extracted_edge,
@@ -1583,12 +1568,11 @@ class EdgeDecision:
 
 
 async def decide_edge_against_candidates(
-    llm_client: LLMClient,
     extracted_edge: EntityEdge,
     related_edges: list[EntityEdge],
     existing_edges: list[EntityEdge],
     *,
-    clients: GraphitiClients | None = None,
+    clients: GraphitiClients,
     precomputed_decision: EdgeDuplicate | None = None,
 ) -> EdgeDecision:
     """Decide if an edge is a duplicate of a candidate and which candidates it contradicts.
@@ -1597,30 +1581,27 @@ async def decide_edge_against_candidates(
     candidates. The function extracts no attributes and no timestamps, and it changes
     no edge.
 
-    A `precomputed_decision` (Archolith fork, menhir#91 batch edge dedupe) replaces the
-    model call; the exact-match fast path and index validation still apply.
+    A `precomputed_decision` (a batch answer, or the empty decision of an edge whose
+    candidates were all prefiltered) replaces the model call. The exact match still comes
+    first and the idx checks still apply.
     """
     # Fast path: if the fact text and endpoints already exist verbatim, reuse the matching edge.
-    normalized_fact = _normalize_string_exact(extracted_edge.fact)
-    for edge in related_edges:
-        if (
-            edge.source_node_uuid == extracted_edge.source_node_uuid
-            and edge.target_node_uuid == extracted_edge.target_node_uuid
-            and _normalize_string_exact(edge.fact) == normalized_fact
-        ):
-            return EdgeDecision(exact_match=edge)
+    exact_match = find_verbatim_related_edge(extracted_edge, related_edges)
+    if exact_match is not None:
+        return EdgeDecision(exact_match=exact_match)
 
     start = time()
 
+    # Invalidation candidates start where duplicate candidates end
     invalidation_idx_offset = len(related_edges)
 
     if precomputed_decision is not None:
         response_object = precomputed_decision
     else:
         # Prepare context for LLM with continuous indexing
-        related_edges_context = [{'idx': i, 'fact': edge.fact} for i, edge in enumerate(related_edges)]
-
-        # Invalidation candidates start where duplicate candidates end
+        related_edges_context = [
+            {'idx': i, 'fact': edge.fact} for i, edge in enumerate(related_edges)
+        ]
         invalidation_edge_candidates_context = [
             {'idx': invalidation_idx_offset + i, 'fact': existing_edge.fact}
             for i, existing_edge in enumerate(existing_edges)
@@ -1638,17 +1619,16 @@ async def decide_edge_against_candidates(
                 len(related_edges),
                 f' (idx 0-{len(related_edges) - 1})' if related_edges else '',
                 len(existing_edges),
-                f' (idx {invalidation_idx_offset}-{invalidation_idx_offset + len(existing_edges) - 1})'
+                f' (idx {invalidation_idx_offset}-'
+                f'{invalidation_idx_offset + len(existing_edges) - 1})'
                 if existing_edges
                 else '',
             )
 
         llm_response = await generate_prompt_response(
-            llm_client,
+            clients,
             'dedupe_edges.resolve_edge',
-            prompt_library.dedupe_edges.resolve_edge,
             context,
-            clients=clients,
             response_model=EdgeDuplicate,
             model_size=ModelSize.small,
         )
@@ -1697,16 +1677,46 @@ async def decide_edge_against_candidates(
     )
 
 
+async def _extract_edge_attributes(
+    edge: EntityEdge,
+    edge_model: type[BaseModel],
+    episode: EpisodicNode,
+    clients: GraphitiClients,
+) -> None:
+    edge_attributes_context = {
+        'fact': edge.fact,
+        'reference_time': episode.valid_at if episode is not None else None,
+        'existing_attributes': edge.attributes,
+    }
+    edge_attributes_response = await generate_prompt_response(
+        clients,
+        'extract_edges.extract_attributes',
+        edge_attributes_context,
+        response_model=edge_model,  # type: ignore
+        model_size=ModelSize.small,
+        attribute_extraction=True,
+    )
+    merged, _ = apply_capped_attributes(
+        edge_attributes_response,
+        edge_model,
+        edge.attributes,
+        merge_mode='replace',
+        prompt_name='extract_edges.extract_attributes',
+        entity_uuid=edge.uuid,
+        group_id=edge.group_id,
+    )
+    edge.attributes = merged
+
+
 async def _dedupe_extracted_edge(
-    llm_client: LLMClient,
     extracted_edge: EntityEdge,
     related_edges: list[EntityEdge],
     existing_edges: list[EntityEdge],
     episode: EpisodicNode,
     edge_type_candidates: dict[str, type[BaseModel]] | None = None,
-    preserved_attributes: frozenset[str] = frozenset(),
     *,
-    clients: GraphitiClients | None = None,
+    clients: GraphitiClients,
+    preserved_attributes: frozenset[str] = frozenset(),
     precomputed_decision: EdgeDuplicate | None = None,
 ) -> tuple[EntityEdge, list[EntityEdge], list[EntityEdge] | None]:
     """Deduplicate an extracted edge and gather the edges it might contradict.
@@ -1719,8 +1729,6 @@ async def _dedupe_extracted_edge(
 
     Parameters
     ----------
-    llm_client : LLMClient
-        Client used to invoke the LLM for deduplication and attribute extraction.
     extracted_edge : EntityEdge
         Newly extracted edge whose canonical representation is being resolved.
     related_edges : list[EntityEdge]
@@ -1731,77 +1739,47 @@ async def _dedupe_extracted_edge(
         Episode providing content context when extracting edge attributes.
     edge_type_candidates : dict[str, type[BaseModel]] | None
         Custom edge types permitted for the current source/target signature.
+    clients : GraphitiClients
+        The clients used for prompt generation and graph access.
     preserved_attributes : frozenset[str]
-        Names of edge properties stored by the caller outside Graphiti. On the LLM
-        duplicate path they keep their stored values when attributes are recomputed
-        or cleared, so the edge save does not drop them; only a schema field the
-        recomputation produced overrides one. A new (non-duplicate) edge is unaffected.
-    clients: optional bundle that selects prompt overrides and model routes.
+        Names of edge properties stored by the caller outside Graphiti. When the edge resolves
+        to a duplicate they keep their stored values across the attribute recompute or clear,
+        so the full-replace save does not drop them; only a schema field that the recompute
+        produced overrides one. A new (non-duplicate) edge is unaffected.
+    precomputed_decision : EdgeDuplicate | None
+        A decision made elsewhere (a batch answer, or the empty decision of an edge whose
+        candidates were all prefiltered). It replaces the model call, and the edge does not
+        take the zero-candidate return below, so own-end expiry still runs for it.
 
     Returns
     -------
-    tuple[EntityEdge, list[EntityEdge], list[EntityEdge]]
-        The resolved edge, any duplicates, and edges to invalidate.
+    tuple[EntityEdge, list[EntityEdge], list[EntityEdge] | None]
+        The resolved edge, duplicates, and invalidation candidates or None.
     """
-    resolver_kwargs = {'clients': clients} if clients is not None else {}
 
     def append_episode_provenance(resolved_edge: EntityEdge) -> None:
         for episode_uuid in [*extracted_edge.episodes, episode.uuid]:
             if episode_uuid not in resolved_edge.episodes:
                 resolved_edge.episodes.append(episode_uuid)
-        _apply_update_to_own_copy(resolved_edge, extracted_edge)
-
-    if precomputed_decision is None:
-        filtered = _prefilter_invalidation_candidates(extracted_edge, related_edges, existing_edges)
-        if existing_edges and not filtered and not related_edges:
-            # The prefilter emptied the candidates. Skip the model call but stay on the decision
-            # path: the zero-candidate return below skips own-end expiry and edge_expiry_hook.
-            precomputed_decision = EdgeDuplicate(duplicate_facts=[], contradicted_facts=[])
-        existing_edges = filtered
 
     # Nothing to compare against, so there is no duplicate and nothing to contradict.
     if precomputed_decision is None and len(related_edges) == 0 and len(existing_edges) == 0:
         # Still extract custom attributes and timestamps even when no dedup needed
         edge_model = edge_type_candidates.get(extracted_edge.name) if edge_type_candidates else None
         if edge_model is not None and len(edge_model.model_fields) != 0:
-            edge_attributes_context = {
-                'fact': extracted_edge.fact,
-                'reference_time': episode.valid_at if episode is not None else None,
-                'existing_attributes': extracted_edge.attributes,
-            }
-            edge_attributes_response = await generate_prompt_response(
-                llm_client,
-                'extract_edges.extract_attributes',
-                prompt_library.extract_edges.extract_attributes,
-                edge_attributes_context,
-                clients=clients,
-                response_model=edge_model,  # type: ignore
-                model_size=ModelSize.small,
-                attribute_extraction=True,
-            )
-            merged, _ = apply_capped_attributes(
-                edge_attributes_response,
-                edge_model,
-                extracted_edge.attributes,
-                merge_mode='replace',
-                prompt_name='extract_edges.extract_attributes',
-                entity_uuid=extracted_edge.uuid,
-                group_id=extracted_edge.group_id,
-            )
-            extracted_edge.attributes = merged
+            await _extract_edge_attributes(extracted_edge, edge_model, episode, clients)
             extracted_edge._attributes_resolved = True
 
-        await _extract_edge_timestamps(llm_client, extracted_edge, episode, **resolver_kwargs)
+        await _extract_edge_timestamps(extracted_edge, episode, clients=clients)
 
         return extracted_edge, [], None
 
     decision = await decide_edge_against_candidates(
-        llm_client,
         extracted_edge,
         related_edges,
         existing_edges,
         clients=clients,
-        **_precomputed_decision_kwargs(precomputed_decision),
+        **precomputed_decision_kwargs(precomputed_decision),
     )
 
     # Fast path: the fact text and endpoints already exist verbatim, so reuse the matching edge.
@@ -1820,13 +1798,10 @@ async def _dedupe_extracted_edge(
 
     invalidation_candidates: list[EntityEdge] = decision.contradicted
 
-    # Archolith fork (menhir#251): the edge being saved never contradicts its own stored
-    # copy. On an update by uuid (add_triplet) the same-pair search returns that copy;
-    # invalidating it would send two copies with different facts to the save, which keeps
-    # the old fact. When the update resolves to a different edge, its old stored copy is
-    # not saved alongside, so it may still be invalidated.
-    self_copies = [c for c in invalidation_candidates if c.uuid == resolved_edge.uuid]
-    if self_copies:
+    # The edge being saved never contradicts its own stored copy. A caller that supplies the uuid
+    # gets that copy back as a candidate; invalidating it would send two copies with different
+    # facts to the save. Extracted edges have fresh uuids, so nothing changes for them.
+    if any(c.uuid == resolved_edge.uuid for c in invalidation_candidates):
         logger.info(
             'Dropped the stored copy of edge %s from its own invalidation candidates',
             resolved_edge.uuid,
@@ -1835,8 +1810,6 @@ async def _dedupe_extracted_edge(
             c for c in invalidation_candidates if c.uuid != resolved_edge.uuid
         ]
 
-    # Only extract structured attributes if the edge's relation_type matches an allowed custom type
-    # AND the edge model exists for this node pair signature
     # Stored values of caller-owned keys on a duplicate; a new edge clears as upstream.
     kept = (
         {
@@ -1847,34 +1820,11 @@ async def _dedupe_extracted_edge(
         if preserved_attributes and resolved_edge is not extracted_edge
         else {}
     )
+    # Only extract structured attributes if the edge's relation_type matches an allowed custom type
+    # AND the edge model exists for this node pair signature
     edge_model = edge_type_candidates.get(resolved_edge.name) if edge_type_candidates else None
     if edge_model is not None and len(edge_model.model_fields) != 0:
-        edge_attributes_context = {
-            'fact': resolved_edge.fact,
-            'reference_time': episode.valid_at if episode is not None else None,
-            'existing_attributes': resolved_edge.attributes,
-        }
-
-        edge_attributes_response = await generate_prompt_response(
-            llm_client,
-            'extract_edges.extract_attributes',
-            prompt_library.extract_edges.extract_attributes,
-            edge_attributes_context,
-            clients=clients,
-            response_model=edge_model,  # type: ignore
-            model_size=ModelSize.small,
-            attribute_extraction=True,
-        )
-        merged, _ = apply_capped_attributes(
-            edge_attributes_response,
-            edge_model,
-            resolved_edge.attributes,
-            merge_mode='replace',
-            prompt_name='extract_edges.extract_attributes',
-            entity_uuid=resolved_edge.uuid,
-            group_id=resolved_edge.group_id,
-        )
-        resolved_edge.attributes = merged
+        await _extract_edge_attributes(resolved_edge, edge_model, episode, clients)
     elif edge_type_candidates is not None:
         # Schema map was supplied but this relation has no model. Clear
         # attributes that belong to a prior schema. Do not wipe when the
@@ -1883,7 +1833,7 @@ async def _dedupe_extracted_edge(
         resolved_edge.attributes = {}
     if kept:
         # Caller-owned properties survive the recompute/clear above and the full-replace save.
-        # Only a schema field the recomputation produced beats the stored value: the attribute
+        # Only a schema field the recompute produced beats the stored value: the attribute
         # LLM may echo (or null) any existing key it was shown.
         schema_fields = set(edge_model.model_fields) if edge_model is not None else set()
         recomputed = resolved_edge.attributes
@@ -1899,7 +1849,7 @@ async def _dedupe_extracted_edge(
 
     # Extract timestamps for new edges (duplicated edges retain their existing timestamps)
     if resolved_edge.uuid == extracted_edge.uuid:
-        await _extract_edge_timestamps(llm_client, resolved_edge, episode, **resolver_kwargs)
+        await _extract_edge_timestamps(resolved_edge, episode, clients=clients)
 
     end = time()
     logger.debug(
@@ -1910,59 +1860,7 @@ async def _dedupe_extracted_edge(
     return resolved_edge, decision.duplicates, invalidation_candidates
 
 
+# The batch path runs only while these are the module's own functions: a test double or a
+# caller that replaces one of them expects its own call shape and must not be bypassed.
 _ORIGINAL_DEDUPE_EXTRACTED_EDGE = _dedupe_extracted_edge
 _ORIGINAL_DECIDE_EDGE_AGAINST_CANDIDATES = decide_edge_against_candidates
-
-
-async def filter_existing_duplicate_of_edges(
-    driver: GraphDriver, duplicates_node_tuples: list[tuple[EntityNode, EntityNode]]
-) -> list[tuple[EntityNode, EntityNode]]:
-    if not duplicates_node_tuples:
-        return []
-
-    duplicate_nodes_map = {
-        (source.uuid, target.uuid): (source, target) for source, target in duplicates_node_tuples
-    }
-
-    if driver.provider == GraphProvider.NEPTUNE:
-        query: LiteralString = """
-            UNWIND $duplicate_node_uuids AS duplicate_tuple
-            MATCH (n:Entity {uuid: duplicate_tuple.source})-[r:RELATES_TO {name: 'IS_DUPLICATE_OF'}]->(m:Entity {uuid: duplicate_tuple.target})
-            RETURN DISTINCT
-                n.uuid AS source_uuid,
-                m.uuid AS target_uuid
-        """
-
-        duplicate_nodes = [
-            {'source': source.uuid, 'target': target.uuid}
-            for source, target in duplicates_node_tuples
-        ]
-
-        records, _, _ = await driver.execute_query(
-            query,
-            duplicate_node_uuids=duplicate_nodes,
-            routing_='r',
-        )
-    else:
-        query: LiteralString = """
-            UNWIND $duplicate_node_uuids AS duplicate_tuple
-            MATCH (n:Entity {uuid: duplicate_tuple[0]})-[r:RELATES_TO {name: 'IS_DUPLICATE_OF'}]->(m:Entity {uuid: duplicate_tuple[1]})
-            RETURN DISTINCT
-                n.uuid AS source_uuid,
-                m.uuid AS target_uuid
-        """
-        duplicate_node_uuids = list(duplicate_nodes_map.keys())
-
-        records, _, _ = await driver.execute_query(
-            query,
-            duplicate_node_uuids=duplicate_node_uuids,
-            routing_='r',
-        )
-
-    # Remove duplicates that already have the IS_DUPLICATE_OF edge
-    for record in records:
-        duplicate_tuple = (record.get('source_uuid'), record.get('target_uuid'))
-        if duplicate_nodes_map.get(duplicate_tuple):
-            duplicate_nodes_map.pop(duplicate_tuple)
-
-    return list(duplicate_nodes_map.values())

@@ -1,15 +1,13 @@
-"""Fork-native None-hardening regression tests.
+"""None-hardening regression tests.
 
-Replaces Menhir installers #5 (`_patch_graphiti_none_replace`), #7
-(`_patch_graphiti_node_summary_none`), and #8 (`_patch_graphiti_edge_none_fields`)
-with native Pydantic validators and direct method hardening.
-
-Degenerate (explicit-None) payloads are fed through ``model_validate`` with
+Ported from the fork's ``tests/test_model_none_hardening.py``: native Pydantic
+validators and direct method hardening guard against degenerate (explicit-None)
+payloads. Degenerate payloads are fed through ``model_validate`` with
 ``dict[str, Any]`` inputs so the intentionally invalid values stay type-correct.
 """
 
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -19,7 +17,7 @@ from graphiti_core.edges import EntityEdge
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.nodes import CommunityNode, EntityNode
 
-_NOW = datetime.now(timezone.utc)
+_NOW = datetime.now(UTC)
 
 
 class _StubEmbedder(EmbedderClient):
@@ -34,6 +32,10 @@ class _StubEmbedder(EmbedderClient):
         assert isinstance(input_data, list) and all(isinstance(s, str) for s in input_data)
         self.received.append(input_data)
         return [0.1, 0.2, 0.3]
+
+    async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
+        # Required by the abstract base in this version; these tests never call it.
+        raise AssertionError('create_batch should not be used by these tests')
 
 
 def _valid_edge_payload() -> dict[str, Any]:
@@ -53,7 +55,7 @@ def _make_edge(**overrides: Any) -> EntityEdge:
     return EntityEdge(**payload)
 
 
-# --- EntityNode.summary (#7) ---
+# --- EntityNode.summary ---
 
 
 def test_entity_node_explicit_none_summary_becomes_empty_string():
@@ -71,7 +73,7 @@ def test_entity_node_real_summary_preserved():
     assert node.summary == 'a real summary'
 
 
-# --- EntityEdge None coercion (#8) ---
+# --- EntityEdge None coercion ---
 
 
 def test_degenerate_edge_constructs_with_none_fields():
@@ -141,7 +143,7 @@ def test_edge_missing_required_field_still_raises():
         EntityEdge.model_validate(payload)
 
 
-# --- Embedding safety (#5) ---
+# --- Embedding safety ---
 
 
 @pytest.mark.asyncio

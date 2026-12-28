@@ -27,8 +27,7 @@ EPISODIC_EDGE_SAVE = """
 """
 
 
-def get_episodic_edge_save_bulk_query(provider: GraphProvider) -> str:
-    return """
+EPISODIC_EDGE_SAVE_BULK = """
         UNWIND $episodic_edges AS edge
         MATCH (episode:Episodic {uuid: edge.source_node_uuid})
         MATCH (node:Entity {uuid: edge.target_node_uuid})
@@ -40,7 +39,7 @@ def get_episodic_edge_save_bulk_query(provider: GraphProvider) -> str:
     """
 
 
-EPISODIC_EDGE_RETURN = """
+SIMPLE_EDGE_RETURN = """
     e.uuid AS uuid,
     e.group_id AS group_id,
     n.uuid AS source_node_uuid,
@@ -120,26 +119,26 @@ def get_falkor_mixed_edge_save_query() -> str:
     return _falkor_edge_save(bulk=True, stored=False, mixed=True)
 
 
-# Archolith fork (menhir#261): the save of an edge loaded from the store. After the endpoints
-# match, every stored copy of its uuid is locked; when none is left, another writer deleted the
-# edge and the row is skipped, so a stale save never recreates it. A delete that commits
-# between reading the copies and locking them fails this transaction instead. The copies are
-# unlocked after the save (a copy that is e already lost the lock to the full replace).
+# The save of an edge loaded from the store. After the endpoints match, every stored copy of
+# its uuid (between any two nodes) is locked and then unlocked in the same query. Neo4j holds a
+# lock until the transaction ends, whatever the property value is, so a delete that is still
+# open makes the save wait. When the delete has committed, no copy is left and the row is
+# skipped; when the edge was moved to other nodes, the MATCH between this row's own endpoints
+# finds nothing and the row is skipped too. The save only MATCHes, so it never creates the
+# edge. The unlock comes before the MATCH on purpose: a row dropped by the MATCH would never
+# reach an unlock placed after the save and would leave the lock property on the moved edge.
 _NEO4J_LOCK_STORED_COPIES = """
                 WITH source, target{carry}, [()-[stored:RELATES_TO {{uuid: {row}.uuid}}]->() | stored] AS stored_copies
                 WHERE size(stored_copies) > 0
                 FOREACH (stored IN stored_copies | SET stored._graphiti_save_lock = true)
-"""
-_NEO4J_UNLOCK_STORED_COPIES = """
                 FOREACH (stored IN stored_copies | REMOVE stored._graphiti_save_lock)
+                WITH source, target{carry}
 """
 
 
-def get_entity_edge_save_query(
-    provider: GraphProvider, has_aoss: bool = False, stored: bool = False
-) -> str:
-    """Save one entity edge. ``stored`` (Neo4j and FalkorDB): the edge was loaded from the store, so the
-    save skips it when another writer has deleted it (menhir#261)."""
+def get_entity_edge_save_query(provider: GraphProvider, stored: bool = False) -> str:
+    """Save one entity edge. ``stored`` (Neo4j and FalkorDB): the edge was loaded from the store,
+    so the save skips it when another writer has deleted it."""
     match provider:
         case GraphProvider.FALKORDB:
             return _falkor_edge_save(bulk=False, stored=stored)
@@ -163,9 +162,8 @@ def get_entity_edge_save_query(
             """
         case _:  # Neo4j
             save_embedding_query = (
-                """WITH e CALL db.create.setRelationshipVectorProperty(e, "fact_embedding", $edge_data.fact_embedding)"""
-                if not has_aoss
-                else ''
+                """WITH e CALL db.create.setRelationshipVectorProperty("""
+                """e, "fact_embedding", $edge_data.fact_embedding)"""
             )
             if stored:
                 return (
@@ -175,36 +173,31 @@ def get_entity_edge_save_query(
                         """
                     + _NEO4J_LOCK_STORED_COPIES.format(row='$edge_data', carry='')
                     + """
-                        MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
+                        MATCH (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
                         """
-                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='$edge_data', carry=', stored_copies')
-                    + _NEO4J_UNLOCK_STORED_COPIES
+                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='$edge_data', carry='')
                     + save_embedding_query
                     + """
                 RETURN e.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at
                 """
                 )
             return (
-                (
-                    """
+                """
                         MATCH (source:Entity {uuid: $edge_data.source_uuid})
                         MATCH (target:Entity {uuid: $edge_data.target_uuid})
                         MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
                         """
-                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='$edge_data', carry='')
-                    + save_embedding_query
-                )
+                + _NEO4J_KEEP_STORED_EXPIRY.format(row='$edge_data', carry='')
+                + save_embedding_query
                 + """
                 RETURN e.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at
                 """
             )
 
 
-def get_entity_edge_save_bulk_query(
-    provider: GraphProvider, has_aoss: bool = False, stored: bool = False
-) -> str:
-    """Save a batch of entity edges. ``stored`` (Neo4j and FalkorDB): every row is an edge loaded from
-    the store, skipped when another writer has deleted it (menhir#261)."""
+def get_entity_edge_save_bulk_query(provider: GraphProvider, stored: bool = False) -> str:
+    """Save a batch of entity edges. ``stored`` (Neo4j and FalkorDB): every row is an edge loaded
+    from the store, skipped when another writer has deleted it."""
     match provider:
         case GraphProvider.FALKORDB:
             return _falkor_edge_save(bulk=True, stored=stored)
@@ -230,9 +223,8 @@ def get_entity_edge_save_bulk_query(
             """
         case _:
             save_embedding_query = (
-                'WITH e, edge CALL db.create.setRelationshipVectorProperty(e, "fact_embedding", edge.fact_embedding)'
-                if not has_aoss
-                else ''
+                """WITH e, edge CALL db.create.setRelationshipVectorProperty("""
+                """e, "fact_embedding", edge.fact_embedding)"""
             )
             if stored:
                 return (
@@ -243,10 +235,9 @@ def get_entity_edge_save_bulk_query(
                     """
                     + _NEO4J_LOCK_STORED_COPIES.format(row='edge', carry=', edge')
                     + """
-                    MERGE (source)-[e:RELATES_TO {uuid: edge.uuid}]->(target)
+                    MATCH (source)-[e:RELATES_TO {uuid: edge.uuid}]->(target)
                     """
-                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='edge', carry=', edge, stored_copies')
-                    + _NEO4J_UNLOCK_STORED_COPIES
+                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='edge', carry=', edge')
                     + save_embedding_query
                     + """
                 RETURN edge.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at
@@ -267,14 +258,14 @@ def get_entity_edge_save_bulk_query(
             )
 
 
-def get_entity_edge_update_bulk_query(provider: GraphProvider, has_aoss: bool = False) -> str:
+def get_entity_edge_update_bulk_query(provider: GraphProvider) -> str:
     """Return the bulk save query of the provider, with `MATCH` in the place of `MERGE`.
 
     The query changes an edge that exists and creates nothing. Concurrent ingestion
     uses it to update a stored edge, so that an edge that a different writer deleted
     is not created again.
     """
-    query = get_entity_edge_save_bulk_query(provider, has_aoss)
+    query = get_entity_edge_save_bulk_query(provider)
     if query.count('MERGE (source)-[') != 1:
         raise ValueError(f'no update query for the entity edge save query of {provider}')
     return query.replace('MERGE (source)-[', 'MATCH (source)-[')
@@ -350,15 +341,6 @@ def get_community_edge_save_query(provider: GraphProvider) -> str:
             """
 
 
-COMMUNITY_EDGE_RETURN = """
-    e.uuid AS uuid,
-    e.group_id AS group_id,
-    n.uuid AS source_node_uuid,
-    m.uuid AS target_node_uuid,
-    e.created_at AS created_at
-"""
-
-
 HAS_EPISODE_EDGE_SAVE = """
     MATCH (saga:Saga {uuid: $saga_uuid, group_id: $group_id})
     MATCH (episode:Episodic {uuid: $episode_uuid, group_id: $group_id})
@@ -369,15 +351,6 @@ HAS_EPISODE_EDGE_SAVE = """
     RETURN e.uuid AS uuid
 """
 
-HAS_EPISODE_EDGE_RETURN = """
-    e.uuid AS uuid,
-    e.group_id AS group_id,
-    n.uuid AS source_node_uuid,
-    m.uuid AS target_node_uuid,
-    e.created_at AS created_at
-"""
-
-
 NEXT_EPISODE_EDGE_SAVE = """
     MATCH (source_episode:Episodic {uuid: $source_episode_uuid, group_id: $group_id})
     MATCH (target_episode:Episodic {uuid: $target_episode_uuid, group_id: $group_id})
@@ -386,12 +359,4 @@ NEXT_EPISODE_EDGE_SAVE = """
         e.group_id = $group_id,
         e.created_at = $created_at
     RETURN e.uuid AS uuid
-"""
-
-NEXT_EPISODE_EDGE_RETURN = """
-    e.uuid AS uuid,
-    e.group_id AS group_id,
-    n.uuid AS source_node_uuid,
-    m.uuid AS target_node_uuid,
-    e.created_at AS created_at
 """

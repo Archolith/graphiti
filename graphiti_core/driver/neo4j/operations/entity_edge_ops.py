@@ -17,12 +17,14 @@ limitations under the License.
 import logging
 
 from graphiti_core.driver.driver import GraphProvider
+from graphiti_core.driver.neo4j.operations.utils import execute_batched_relationship_delete
 from graphiti_core.driver.operations.entity_edge_ops import EntityEdgeOperations
 from graphiti_core.driver.query_executor import QueryExecutor, Transaction
 from graphiti_core.driver.record_parsers import entity_edge_from_record
 from graphiti_core.edges import (
     EntityEdge,
     entity_edge_save_row,
+    reconcile_edge_copies,
     save_entity_edge,
     save_entity_edge_rows,
 )
@@ -51,12 +53,8 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
         executor: QueryExecutor,
         edges: list[EntityEdge],
         tx: Transaction | None = None,
-        batch_size: int = 100,
     ) -> None:
-        # Imported here: the maintenance package imports the drivers.
-        from graphiti_core.utils.maintenance.edge_operations import reconcile_edge_copies
-
-        # Archolith fork: copies of one edge in a batch get one merged state (menhir#262).
+        # Copies of one stored edge in this batch write the same row; repeatable.
         reconcile_edge_copies(edges, [])
         prepared = [entity_edge_save_row(edge) for edge in edges]
         run = tx.run if tx is not None else executor.execute_query
@@ -69,13 +67,13 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
         tx: Transaction | None = None,
     ) -> None:
         query = """
-            MATCH (n)-[e:MENTIONS|RELATES_TO|HAS_MEMBER {uuid: $uuid}]->(m)
+            MATCH (n)-[e:MENTIONS|RELATES_TO|HAS_MEMBER {uuid: $uuid, group_id: $group_id}]->(m)
             DELETE e
         """
         if tx is not None:
-            await tx.run(query, uuid=edge.uuid)
+            await tx.run(query, uuid=edge.uuid, group_id=edge.group_id)
         else:
-            await executor.execute_query(query, uuid=edge.uuid)
+            await executor.execute_query(query, uuid=edge.uuid, group_id=edge.group_id)
 
         logger.debug(f'Deleted Edge: {edge.uuid}')
 
@@ -83,29 +81,50 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         uuids: list[str],
+        group_id: str,
         tx: Transaction | None = None,
     ) -> None:
         query = """
             MATCH (n)-[e:MENTIONS|RELATES_TO|HAS_MEMBER]->(m)
-            WHERE e.uuid IN $uuids
+            WHERE e.uuid IN $uuids AND e.group_id = $group_id
             DELETE e
         """
         if tx is not None:
-            await tx.run(query, uuids=uuids)
+            await tx.run(query, uuids=uuids, group_id=group_id)
         else:
-            await executor.execute_query(query, uuids=uuids)
+            await executor.execute_query(query, uuids=uuids, group_id=group_id)
+
+    async def delete_by_group_id(
+        self,
+        executor: QueryExecutor,
+        group_id: str,
+        tx: Transaction | None = None,
+        batch_size: int = 100,
+    ) -> None:
+        match_query = """
+            MATCH ()-[r:RELATES_TO]->()
+            WHERE r.group_id = $group_id
+        """
+        await execute_batched_relationship_delete(
+            executor, tx, match_query, batch_size, group_id=group_id
+        )
 
     async def get_by_uuid(
         self,
         executor: QueryExecutor,
         uuid: str,
+        group_id: str,
     ) -> EntityEdge:
         query = """
-            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid}]->(m:Entity)
+            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid, group_id: $group_id}]->(m:Entity)
             RETURN
-            """ + get_entity_edge_return_query(GraphProvider.NEO4J)
-        records, _, _ = await executor.execute_query(query, uuid=uuid, routing_='r')
+            """
+        query += get_entity_edge_return_query(GraphProvider.NEO4J)
+        records, _, _ = await executor.execute_query(
+            query, uuid=uuid, group_id=group_id, routing_='r'
+        )
         edges = [entity_edge_from_record(r) for r in records]
+        edges = [edge for edge in edges if edge.group_id == group_id]
         if len(edges) == 0:
             raise EdgeNotFoundError(uuid)
         return edges[0]
@@ -114,16 +133,22 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         uuids: list[str],
+        group_id: str,
     ) -> list[EntityEdge]:
         if not uuids:
             return []
         query = """
             MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity)
-            WHERE e.uuid IN $uuids
+            WHERE e.uuid IN $uuids AND e.group_id = $group_id
             RETURN
-            """ + get_entity_edge_return_query(GraphProvider.NEO4J)
-        records, _, _ = await executor.execute_query(query, uuids=uuids, routing_='r')
-        return [entity_edge_from_record(r) for r in records]
+            """
+        query += get_entity_edge_return_query(GraphProvider.NEO4J)
+        records, _, _ = await executor.execute_query(
+            query, uuids=uuids, group_id=group_id, routing_='r'
+        )
+        edges = [entity_edge_from_record(r) for r in records]
+        edges = [edge for edge in edges if edge.group_id == group_id]
+        return edges
 
     async def get_by_group_ids(
         self,
@@ -131,9 +156,17 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
         group_ids: list[str],
         limit: int | None = None,
         uuid_cursor: str | None = None,
+        with_embeddings: bool = False,
     ) -> list[EntityEdge]:
         cursor_clause = 'AND e.uuid < $uuid' if uuid_cursor else ''
         limit_clause = 'LIMIT $limit' if limit is not None else ''
+        with_embeddings_clause = (
+            """,
+                e.fact_embedding AS fact_embedding
+                """
+            if with_embeddings
+            else ''
+        )
         query = (
             """
             MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity)
@@ -144,6 +177,7 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
             RETURN
             """
             + get_entity_edge_return_query(GraphProvider.NEO4J)
+            + with_embeddings_clause
             + """
             ORDER BY e.uuid DESC
             """
@@ -163,15 +197,18 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
         executor: QueryExecutor,
         source_node_uuid: str,
         target_node_uuid: str,
+        group_id: str,
     ) -> list[EntityEdge]:
         query = """
             MATCH (n:Entity {uuid: $source_node_uuid})-[e:RELATES_TO]->(m:Entity {uuid: $target_node_uuid})
+            WHERE e.group_id = $group_id
             RETURN
             """ + get_entity_edge_return_query(GraphProvider.NEO4J)
         records, _, _ = await executor.execute_query(
             query,
             source_node_uuid=source_node_uuid,
             target_node_uuid=target_node_uuid,
+            group_id=group_id,
             routing_='r',
         )
         return [entity_edge_from_record(r) for r in records]
@@ -180,24 +217,31 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         node_uuid: str,
+        group_id: str,
     ) -> list[EntityEdge]:
         query = """
             MATCH (n:Entity {uuid: $node_uuid})-[e:RELATES_TO]-(m:Entity)
+            WHERE e.group_id = $group_id
             RETURN
             """ + get_entity_edge_return_query(GraphProvider.NEO4J)
-        records, _, _ = await executor.execute_query(query, node_uuid=node_uuid, routing_='r')
+        records, _, _ = await executor.execute_query(
+            query, node_uuid=node_uuid, group_id=group_id, routing_='r'
+        )
         return [entity_edge_from_record(r) for r in records]
 
     async def load_embeddings(
         self,
         executor: QueryExecutor,
         edge: EntityEdge,
+        group_id: str,
     ) -> None:
         query = """
-            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid}]->(m:Entity)
+            MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid, group_id: $group_id}]->(m:Entity)
             RETURN e.fact_embedding AS fact_embedding
         """
-        records, _, _ = await executor.execute_query(query, uuid=edge.uuid, routing_='r')
+        records, _, _ = await executor.execute_query(
+            query, uuid=edge.uuid, group_id=group_id, routing_='r'
+        )
         if len(records) == 0:
             raise EdgeNotFoundError(edge.uuid)
         edge.fact_embedding = records[0]['fact_embedding']
@@ -206,15 +250,17 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
         self,
         executor: QueryExecutor,
         edges: list[EntityEdge],
-        batch_size: int = 100,
+        group_id: str,
     ) -> None:
         uuids = [e.uuid for e in edges]
         query = """
             MATCH (n:Entity)-[e:RELATES_TO]-(m:Entity)
-            WHERE e.uuid IN $edge_uuids
+            WHERE e.uuid IN $edge_uuids AND e.group_id = $group_id
             RETURN DISTINCT e.uuid AS uuid, e.fact_embedding AS fact_embedding
         """
-        records, _, _ = await executor.execute_query(query, edge_uuids=uuids, routing_='r')
+        records, _, _ = await executor.execute_query(
+            query, edge_uuids=uuids, group_id=group_id, routing_='r'
+        )
         embedding_map = {r['uuid']: r['fact_embedding'] for r in records}
         for edge in edges:
             if edge.uuid in embedding_map:

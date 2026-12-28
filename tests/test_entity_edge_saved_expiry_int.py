@@ -8,26 +8,25 @@ test_entity_edge_save_keeps_expiry_int.py). Optional _USER / _PASSWORD.
 """
 
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
 
-from graphiti_core.driver.neo4j.operations.entity_edge_ops import Neo4jEntityEdgeOperations
 from graphiti_core.edges import EntityEdge
 from graphiti_core.nodes import EntityNode
-from graphiti_core.utils.bulk_utils import add_nodes_and_edges_bulk
+from graphiti_core.utils.bulk_utils import add_nodes_and_edges_bulk, update_entity_edges_tx
 
 URI = os.getenv('GRAPHITI_SAVE_TEST_NEO4J_URI')
 pytestmark = pytest.mark.skipif(not URI, reason='GRAPHITI_SAVE_TEST_NEO4J_URI not set')
 
-CREATED = datetime(2024, 3, 1, tzinfo=timezone.utc)
-VALID = datetime(2024, 3, 27, tzinfo=timezone.utc)
-T1 = datetime(2024, 3, 28, tzinfo=timezone.utc)
-T2 = datetime(2024, 4, 9, tzinfo=timezone.utc)
-E = datetime(2024, 4, 5, tzinfo=timezone.utc)
+CREATED = datetime(2024, 3, 1, tzinfo=UTC)
+VALID = datetime(2024, 3, 27, tzinfo=UTC)
+T1 = datetime(2024, 3, 28, tzinfo=UTC)
+T2 = datetime(2024, 4, 9, tzinfo=UTC)
+E = datetime(2024, 4, 5, tzinfo=UTC)
 EMBEDDING = [0.1, 0.2, 0.3]
 
 
@@ -57,7 +56,7 @@ async def _nodes(driver, group: str) -> tuple[EntityNode, EntityNode]:
     rome = EntityNode(name='Rome', group_id=group, labels=['Entity'], created_at=CREATED)
     for node in (user, rome):
         node.name_embedding = EMBEDDING
-        await node.save(driver)
+        await driver.entity_node_ops.save(driver, node)
     return user, rome
 
 
@@ -90,26 +89,26 @@ async def _stored(driver, uuid: str) -> tuple[Any, Any]:
     return (x.to_native() if x is not None else None, i.to_native() if i is not None else None)
 
 
-async def _save_single(edge: EntityEdge, driver, user, rome) -> None:
-    await edge.save(driver)
-
-
 async def _save_ops(edge: EntityEdge, driver, user, rome) -> None:
-    await Neo4jEntityEdgeOperations().save(driver, edge)
+    await driver.entity_edge_ops.save(driver, edge)
 
 
 async def _save_ops_bulk(edge: EntityEdge, driver, user, rome) -> None:
-    await Neo4jEntityEdgeOperations().save_bulk(driver, [edge])
+    await driver.entity_edge_ops.save_bulk(driver, [edge])
 
 
 async def _save_bulk_tx(edge: EntityEdge, driver, user, rome) -> None:
     await add_nodes_and_edges_bulk(driver, [], [], [user, rome], [edge], MagicMock())
 
 
+async def _save_update_tx(edge: EntityEdge, driver, user, rome) -> None:
+    await driver.execute_write(update_entity_edges_tx, [edge], MagicMock(), driver)
+
+
 SAVES = pytest.mark.parametrize(
     'save',
-    [_save_single, _save_ops, _save_ops_bulk, _save_bulk_tx],
-    ids=['edge.save', 'ops.save', 'ops.save_bulk', 'add_nodes_and_edges_bulk'],
+    [_save_ops, _save_ops_bulk, _save_bulk_tx, _save_update_tx],
+    ids=['ops.save', 'ops.save_bulk', 'add_nodes_and_edges_bulk', 'update_entity_edges_tx'],
 )
 
 
@@ -121,9 +120,7 @@ async def test_stale_live_save_reports_the_stored_expiry(
 ) -> None:
     user, rome = await _nodes(driver, group)
     base = _edge(user, rome)
-    await _save_single(
-        base.model_copy(update={'expired_at': E, 'invalid_at': T1}), driver, user, rome
-    )
+    await _save_ops(base.model_copy(update={'expired_at': E, 'invalid_at': T1}), driver, user, rome)
     assert await _stored(driver, base.uuid) == (E, T1)
 
     stale = base.model_copy(update={'expired_at': None, 'invalid_at': stale_invalid_at})
@@ -138,7 +135,7 @@ async def test_stale_live_save_reports_the_stored_expiry(
 async def test_saving_over_a_live_stored_edge_leaves_the_edge_as_given(driver, group, save) -> None:
     user, rome = await _nodes(driver, group)
     base = _edge(user, rome, invalid_at=T2)
-    await _save_single(base, driver, user, rome)
+    await _save_ops(base, driver, user, rome)
     assert await _stored(driver, base.uuid) == (None, T2)
 
     again = base.model_copy(update={'episodes': ['ep-1', 'ep-2']})

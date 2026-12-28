@@ -2,6 +2,7 @@
 
 import pytest
 
+from graphiti_core.edges import EntityEdge
 from graphiti_core.graphiti import Graphiti
 
 
@@ -23,7 +24,14 @@ def test_core_edge_fields_are_rejected(value) -> None:
         _graphiti().preserved_edge_attributes = value
 
 
-@pytest.mark.parametrize('value', [[' uuid'], ['fact '], ['time_expiry	']])
+@pytest.mark.parametrize('name', sorted(EntityEdge.model_fields))
+def test_every_1_0_1_entity_edge_field_is_rejected(name) -> None:
+    # Every field of the 1.0.1 EntityEdge row is a core field, so naming one is refused.
+    with pytest.raises(ValueError, match='core edge fields'):
+        _graphiti().preserved_edge_attributes = [name]
+
+
+@pytest.mark.parametrize('value', [[' uuid'], ['fact '], ['time_expiry\t']])
 def test_names_with_surrounding_whitespace_are_rejected(value) -> None:
     # ' uuid' would otherwise slip past the core-field check.
     with pytest.raises(TypeError, match='whitespace'):

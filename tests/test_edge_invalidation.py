@@ -1,29 +1,26 @@
 """Focused no-DB tests for the fork-native edge-invalidation (veto) hook.
 
 Covers:
-- no hook and an always-INVALIDATE hook are identical to upstream on paths 1, 2 and 3
+- no hook and an always-INVALIDATE hook are identical to upstream on every path
 - the motivating counterexample: a lower-authority source cannot end a user edge
 - mixed decisions in one call, and pairs the hook must never be asked about
 - NEWER_CANDIDATE (dated and undated-start branches) and OWN_END veto semantics
 - copies of one stored edge across mentions (reconcile contract)
-- strict return validation, exception propagation
-- call-site wiring (resolve_extracted_edges, dedupe_edges_bulk, add_triplet, AST guard)
-- no cross-talk between concurrent resolutions
+- strict return validation, exception propagation, and the expiry hook together
+- call-site wiring (resolve_extracted_edges) and the hook-argument guard
+- no cross-talk between concurrent resolutions, nor between interleaved writes
 """
 
 import ast
 import asyncio
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid4
 
 import pytest
 
-import graphiti_core.graphiti as graphiti_module
-import graphiti_core.utils.bulk_utils as bulk_utils
 import graphiti_core.utils.maintenance.edge_operations as edge_ops
 from graphiti_core.cross_encoder import CrossEncoderClient
 from graphiti_core.driver.driver import GraphDriver
@@ -41,21 +38,23 @@ from graphiti_core.edge_invalidation import (
 )
 from graphiti_core.edges import EntityEdge
 from graphiti_core.embedder import EmbedderClient
-from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
 from graphiti_core.graphiti import Graphiti
+from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.llm_client import LLMClient
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
+from graphiti_core.prompts import default_chat_prompt_library
 from graphiti_core.search.search_config import SearchResults
 from graphiti_core.utils.maintenance.edge_operations import (
     resolve_extracted_edge,
     resolve_extracted_edges,
 )
+from tests.llm_runtime_helpers import make_clients_for, make_llm_runtime
 
 GROUP_ID = 'invalidation_test_group'
-FIXED_NOW = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
-TRIP_START = datetime(2026, 3, 27, tzinfo=timezone.utc)
-TRIP_END = datetime(2026, 4, 1, tzinfo=timezone.utc)
-MILAN_START = datetime(2026, 3, 28, tzinfo=timezone.utc)
+FIXED_NOW = datetime(2026, 10, 8, 12, 0, tzinfo=UTC)
+TRIP_START = datetime(2026, 3, 27, tzinfo=UTC)
+TRIP_END = datetime(2026, 4, 1, tzinfo=UTC)
+MILAN_START = datetime(2026, 3, 28, tzinfo=UTC)
 
 KEEP = EdgeInvalidationDecision.KEEP
 INVALIDATE = EdgeInvalidationDecision.INVALIDATE
@@ -87,9 +86,43 @@ class RecordingExpiryHook:
         return self.decision
 
 
+# Responses of the dedupe model call, keyed by id(clients): the resolutions run in one test
+# may interleave, so each one keeps its own answer.
+_RESPONSES: dict[int, object] = {}
+
+
+async def _fake_generate_prompt_response(clients, prompt_name, context, **kwargs):
+    """Answer the one model call of a resolution: the dedupe decision."""
+    response = _RESPONSES[id(clients)]
+    return response(context) if callable(response) else response
+
+
+def _clients_for(response) -> GraphitiClients:
+    """Clients whose dedupe model call returns ``response`` (a dict or a context function)."""
+    clients = make_clients_for(
+        MagicMock(),
+        driver=MagicMock(),
+        embedder=MagicMock(),
+        cross_encoder=MagicMock(),
+        tracer=MagicMock(),
+    )
+    _RESPONSES[id(clients)] = response
+    return clients
+
+
+async def _immediate_gather(*coroutines, max_coroutines=None):
+    """Await the coroutines in order: the tests assert the order the resolution writes in."""
+    return [await coroutine for coroutine in coroutines]
+
+
 @pytest.fixture(autouse=True)
 def _fixed_now(monkeypatch):
     monkeypatch.setattr(edge_ops, 'utc_now', lambda: FIXED_NOW)
+
+
+@pytest.fixture(autouse=True)
+def _fake_llm(monkeypatch):
+    monkeypatch.setattr(edge_ops, 'generate_prompt_response', _fake_generate_prompt_response)
 
 
 def _edge(
@@ -130,17 +163,6 @@ def _episode(uuid: str = 'episode_uuid', source_description: str = 'desc') -> Ep
     )
 
 
-def _llm(duplicate_facts: list[int] | None = None, contradicted_facts: list[int] | None = None):
-    client = MagicMock()
-    client.generate_response = AsyncMock(
-        return_value={
-            'duplicate_facts': duplicate_facts or [],
-            'contradicted_facts': contradicted_facts or [],
-        }
-    )
-    return client
-
-
 async def _run(
     hook,
     *,
@@ -156,9 +178,14 @@ async def _run(
     related = related if related is not None else []
     existing = existing if existing is not None else []
     extracted = extracted or _edge('Alice traveled to Rome')
-    llm = _llm(duplicate, [len(related) + i for i in (contradicted or [])])
+    clients = _clients_for(
+        {
+            'duplicate_facts': duplicate or [],
+            'contradicted_facts': [len(related) + i for i in (contradicted or [])],
+        }
+    )
     return await resolve_extracted_edge(
-        llm,
+        clients,
         extracted,
         related,
         existing,
@@ -437,9 +464,13 @@ async def test_target_is_new_true_for_new_edge_false_for_matched_duplicate():
     c2 = _edge('Milan', valid_at=TRIP_START + _days(2))
     hook_dup = PolicyHook()
     resolved, _, _ = await _run(
-        hook_dup, extracted=_edge('Alice visited'), related=[stored], duplicate=[0],
-        existing=[c2], contradicted=[0],
-    )  # fmt: skip
+        hook_dup,
+        extracted=_edge('Alice visited'),
+        related=[stored],
+        duplicate=[0],
+        existing=[c2],
+        contradicted=[0],
+    )
     assert resolved is stored
     (ctx,) = hook_dup.contexts
     assert ctx.reason is Reason.NEWER_CANDIDATE
@@ -511,16 +542,22 @@ async def test_own_end_invalidate_calls_expiry_hook_as_without_hook():
     base_expiry = RecordingExpiryHook()
     base_stored = _edge('Alice was in Rome', invalid_at=TRIP_END, episodes=['first'])
     await _run(
-        None, extracted=_edge('Alice visited'), related=[base_stored], duplicate=[0],
+        None,
+        extracted=_edge('Alice visited'),
+        related=[base_stored],
+        duplicate=[0],
         expiry_hook=base_expiry,
-    )  # fmt: skip
+    )
 
     expiry = RecordingExpiryHook()
     stored = _edge('Alice was in Rome', invalid_at=TRIP_END, episodes=['first'])
     await _run(
-        PolicyHook(), extracted=_edge('Alice visited'), related=[stored], duplicate=[0],
+        PolicyHook(),
+        extracted=_edge('Alice visited'),
+        related=[stored],
+        duplicate=[0],
         expiry_hook=expiry,
-    )  # fmt: skip
+    )
 
     assert len(expiry.contexts) == len(base_expiry.contexts) == 1
     assert expiry.contexts[0].is_duplicate is True
@@ -533,9 +570,13 @@ async def test_own_end_keep_still_runs_newer_candidate_path():
     hook = PolicyHook(lambda c: KEEP if c.reason is Reason.OWN_END else INVALIDATE)
 
     resolved, _, _ = await _run(
-        hook, extracted=_edge('Alice visited'), related=[stored], duplicate=[0],
-        existing=[milan], contradicted=[0],
-    )  # fmt: skip
+        hook,
+        extracted=_edge('Alice visited'),
+        related=[stored],
+        duplicate=[0],
+        existing=[milan],
+        contradicted=[0],
+    )
 
     assert hook.reasons() == [Reason.OWN_END, Reason.NEWER_CANDIDATE]
     assert resolved is stored
@@ -557,22 +598,31 @@ async def test_own_end_keep_never_moves_invalid_at_later_than_own_end():
 
     base_stored, base_later = build()
     _, base_invalidated, _ = await _run(
-        None, extracted=_edge('Alice visited'), related=[base_stored], duplicate=[0],
-        existing=[base_later], contradicted=[0],
-    )  # fmt: skip
+        None,
+        extracted=_edge('Alice visited'),
+        related=[base_stored],
+        duplicate=[0],
+        existing=[base_later],
+        contradicted=[0],
+    )
 
     stored, later = build()
     hook = PolicyHook(_own_end_keep_policy(INVALIDATE))
     _, invalidated, _ = await _run(
-        hook, extracted=_edge('Alice visited'), related=[stored], duplicate=[0],
-        existing=[later], contradicted=[0],
-    )  # fmt: skip
+        hook,
+        extracted=_edge('Alice visited'),
+        related=[stored],
+        duplicate=[0],
+        existing=[later],
+        contradicted=[0],
+    )
 
     assert stored.invalid_at == TRIP_END and stored.expired_at is None
     assert hook.reasons() == [Reason.OWN_END]  # the out-of-window candidate is never asked
     assert later.invalid_at is None and later.expired_at is None
     assert invalidated == [] and base_invalidated == []
-    assert stored.invalid_at <= base_stored.invalid_at  # type: ignore[operator]
+    assert stored.invalid_at is not None and base_stored.invalid_at is not None
+    assert stored.invalid_at <= base_stored.invalid_at
 
 
 async def test_own_end_keep_in_window_newer_candidate_can_only_move_invalid_at_earlier():
@@ -586,21 +636,30 @@ async def test_own_end_keep_in_window_newer_candidate_can_only_move_invalid_at_e
 
     base_stored, base_mid = build()
     await _run(
-        None, extracted=_edge('Alice visited'), related=[base_stored], duplicate=[0],
-        existing=[base_mid], contradicted=[0],
-    )  # fmt: skip
+        None,
+        extracted=_edge('Alice visited'),
+        related=[base_stored],
+        duplicate=[0],
+        existing=[base_mid],
+        contradicted=[0],
+    )
 
     stored, mid = build()
     hook = PolicyHook(_own_end_keep_policy(INVALIDATE))
     await _run(
-        hook, extracted=_edge('Alice visited'), related=[stored], duplicate=[0],
-        existing=[mid], contradicted=[0],
-    )  # fmt: skip
+        hook,
+        extracted=_edge('Alice visited'),
+        related=[stored],
+        duplicate=[0],
+        existing=[mid],
+        contradicted=[0],
+    )
 
     assert hook.reasons() == [Reason.OWN_END, Reason.NEWER_CANDIDATE]
     assert stored.invalid_at == mid.valid_at and stored.expired_at == FIXED_NOW
-    assert stored.invalid_at < TRIP_END  # type: ignore[operator]
-    assert stored.invalid_at <= base_stored.invalid_at  # type: ignore[operator]
+    assert stored.invalid_at is not None and base_stored.invalid_at is not None
+    assert stored.invalid_at < TRIP_END
+    assert stored.invalid_at <= base_stored.invalid_at
 
 
 @pytest.mark.parametrize('decision, expired', [(KEEP, None), (INVALIDATE, FIXED_NOW)])
@@ -611,9 +670,13 @@ async def test_undated_stored_duplicate_own_end_keep_still_asks_newer_candidate(
     hook = PolicyHook(_own_end_keep_policy(decision))
 
     resolved, _, _ = await _run(
-        hook, extracted=_edge('Alice visited'), related=[stored], duplicate=[0],
-        existing=[mid], contradicted=[0],
-    )  # fmt: skip
+        hook,
+        extracted=_edge('Alice visited'),
+        related=[stored],
+        duplicate=[0],
+        existing=[mid],
+        contradicted=[0],
+    )
 
     assert resolved is stored
     assert hook.reasons() == [Reason.OWN_END, Reason.NEWER_CANDIDATE]
@@ -686,9 +749,14 @@ async def test_contradiction_cause_is_extracted_edge_not_matched_stored_duplicat
     hook = PolicyHook()
 
     resolved, invalidated, _ = await _run(
-        hook, extracted=extracted, related=[stored], duplicate=[0],
-        existing=[older], contradicted=[0], episode=_episode('episode_other'),
-    )  # fmt: skip
+        hook,
+        extracted=extracted,
+        related=[stored],
+        duplicate=[0],
+        existing=[older],
+        contradicted=[0],
+        episode=_episode('episode_other'),
+    )
 
     assert resolved is stored and invalidated == [older]
     (ctx,) = hook.contexts
@@ -701,7 +769,8 @@ async def test_contradiction_cause_is_extracted_edge_not_matched_stored_duplicat
 
 @pytest.mark.parametrize('case', ['contradiction', 'newer'])
 async def test_repeated_contradicted_index_asks_hook_once_and_matches_no_hook(case):
-    """Fails if a (reason, target, cause) pair is asked twice; 'contradiction' must also equal no-hook (not 'newer', KEEP)."""
+    """Fails if a (reason, target, cause) pair is asked twice; 'contradiction' must also equal
+    no-hook (not 'newer', KEEP)."""
     candidate_start = TRIP_START - _days(10) if case == 'contradiction' else TRIP_START + _days(3)
     # contradiction: INVALIDATE ends the candidate; newer: KEEP is asked once, then memoized
     decision = INVALIDATE if case == 'contradiction' else KEEP
@@ -726,10 +795,10 @@ async def test_related_edge_contradicted_twice_is_asked_once():
     candidate = _edge('Paris', valid_at=TRIP_START - _days(10))
     hook = PolicyHook()
 
-    llm = _llm(None, [0, 0])
+    clients = _clients_for({'duplicate_facts': [], 'contradicted_facts': [0, 0]})
     extracted = _edge('Milan', valid_at=TRIP_START)
     _, invalidated, _ = await resolve_extracted_edge(
-        llm, extracted, [candidate], [], _episode(), None, **edge_invalidation_kwargs(hook)
+        clients, extracted, [candidate], [], _episode(), None, **edge_invalidation_kwargs(hook)
     )
 
     assert len(hook.contexts) == 1
@@ -739,7 +808,7 @@ async def test_related_edge_contradicted_twice_is_asked_once():
 # --- 7c. predicate equivalence ----------------------------------------------------------------
 
 _NAIVE_T0 = datetime(2026, 3, 1)
-_AWARE_T0 = datetime(2026, 3, 1, tzinfo=timezone.utc)
+_AWARE_T0 = datetime(2026, 3, 1, tzinfo=UTC)
 
 
 @pytest.mark.parametrize(
@@ -756,17 +825,20 @@ _AWARE_T0 = datetime(2026, 3, 1, tzinfo=timezone.utc)
         (_AWARE_T0, None, _NAIVE_T0, None, False),
     ],
 )
-def test_contradiction_predicate_matches_resolve_edge_contradictions(
+async def test_contradiction_predicate_matches_resolve_edge_contradictions(
     c_valid, c_invalid, r_valid, r_invalid, expected
 ):
-    """Fails if the shared predicate's legacy decision changes for any date shape (expected column)."""
+    """Fails if the legacy decision changes for any date shape, or the hook is asked otherwise."""
     candidate = _edge('Paris', valid_at=c_valid, invalid_at=c_invalid)
     resolved = _edge('Milan', valid_at=r_valid, invalid_at=r_invalid)
+    hook = PolicyHook()
 
-    predicate = edge_ops._contradiction_invalidates(candidate, resolved)
-    mutated = edge_ops.resolve_edge_contradictions(resolved, [candidate.model_copy()])
+    mutated = edge_ops.resolve_edge_contradictions(resolved.model_copy(), [candidate.model_copy()])
+    await edge_ops.apply_temporal_invalidation_with_hooks(
+        resolved, [candidate], resolved, None, **edge_invalidation_kwargs(hook)
+    )
 
-    assert predicate == bool(mutated) == expected
+    assert (Reason.CONTRADICTION in hook.reasons()) == bool(mutated) == expected
 
 
 # --- 8. copies of one stored edge across mentions -------------------------------------------
@@ -785,13 +857,10 @@ def _stored_copy() -> EntityEdge:
 
 
 async def _resolve_two_mentions(monkeypatch, hook, *, contradicting_first: bool):
-    async def immediate_gather(*aws, max_coroutines=None):
-        return [await aw for aw in aws]
-
     milan = _edge('Alice lives in Milan', uuid='milan', valid_at=MILAN_START)
 
     async def fake_search(clients, query, group_ids, config, search_filter, query_vector=None):
-        if search_filter.edge_uuids is not None:
+        if search_filter.edge_source_node_uuids is not None:
             return SearchResults(edges=[_stored_copy()])
         return SearchResults(edges=[_stored_copy(), milan])
 
@@ -802,27 +871,17 @@ async def _resolve_two_mentions(monkeypatch, hook, *, contradicting_first: bool)
         restating.fact: {'duplicate_facts': [0], 'contradicted_facts': []},
     }
 
-    async def generate_response(messages, **kwargs):
-        text = str(messages)
-        return next(resp for fact, resp in responses.items() if fact in text)
-
-    llm = MagicMock()
-    llm.generate_response = AsyncMock(side_effect=generate_response)
-    monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
+    monkeypatch.setattr(edge_ops, 'semaphore_gather', _immediate_gather)
     monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
-    monkeypatch.setattr(edge_ops, '_extract_edge_timestamps', AsyncMock(return_value=None))
-    monkeypatch.setattr(EntityEdge, 'get_between_nodes', AsyncMock(return_value=[]))
     monkeypatch.setattr(edge_ops, 'search', fake_search)
-    clients = SimpleNamespace(
-        driver=MagicMock(), llm_client=llm, embedder=MagicMock(), cross_encoder=MagicMock()
-    )
+    clients = _clients_for(lambda context: responses[context['new_edge']])
     nodes = [
         EntityNode(uuid='source_uuid', name='Alice', group_id=GROUP_ID, labels=['Entity']),
         EntityNode(uuid='target_uuid', name='Rome', group_id=GROUP_ID, labels=['Entity']),
     ]
     mentions = [contradicting, restating] if contradicting_first else [restating, contradicting]
     resolved, invalidated, _ = await resolve_extracted_edges(
-        clients,  # type: ignore[arg-type]
+        clients,
         mentions,
         _episode('episode_1'),
         nodes,
@@ -901,27 +960,20 @@ async def test_non_enum_return_raises_typeerror(build, bad):
 async def test_resolve_extracted_edges_threads_hook(monkeypatch, with_hook):
     captured: list[dict] = []
 
-    # Upstream 0.31.2 split resolve_extracted_edge: resolve_extracted_edges dedupes every
-    # edge first, then runs _apply_temporal_invalidation (which takes the hooks) per edge.
-    async def fake_dedupe_extracted_edge(*args, **kwargs):
-        return args[1], [], []
-
     async def fake_apply_temporal_invalidation(*args, **kwargs):
         captured.append(kwargs)
         return []
 
-    async def immediate_gather(*aws, max_coroutines=None):
-        return [await aw for aw in aws]
-
+    candidate = _edge('Alice lives in Oslo', valid_at=TRIP_START + _days(5))
     monkeypatch.setattr(edge_ops, 'create_entity_edge_embeddings', AsyncMock(return_value=None))
-    monkeypatch.setattr(EntityEdge, 'get_between_nodes', AsyncMock(return_value=[]))
-    monkeypatch.setattr(edge_ops, 'semaphore_gather', immediate_gather)
-    monkeypatch.setattr(edge_ops, 'search', AsyncMock(return_value=SearchResults()))
-    monkeypatch.setattr(edge_ops, '_dedupe_extracted_edge', fake_dedupe_extracted_edge)
-    monkeypatch.setattr(edge_ops, '_apply_temporal_invalidation', fake_apply_temporal_invalidation)
-    clients = SimpleNamespace(
-        driver=MagicMock(), llm_client=MagicMock(), embedder=MagicMock(), cross_encoder=MagicMock()
+    monkeypatch.setattr(edge_ops, 'semaphore_gather', _immediate_gather)
+    monkeypatch.setattr(
+        edge_ops, 'search', AsyncMock(return_value=SearchResults(edges=[candidate]))
     )
+    monkeypatch.setattr(
+        edge_ops, 'apply_temporal_invalidation_with_hooks', fake_apply_temporal_invalidation
+    )
+    clients = _clients_for({'duplicate_facts': [], 'contradicted_facts': [0]})
     nodes = [
         EntityNode(uuid='source_uuid', name='Alice', group_id=GROUP_ID, labels=['Entity']),
         EntityNode(uuid='target_uuid', name='Rome', group_id=GROUP_ID, labels=['Entity']),
@@ -929,7 +981,7 @@ async def test_resolve_extracted_edges_threads_hook(monkeypatch, with_hook):
     hook = PolicyHook() if with_hook else None
 
     await resolve_extracted_edges(
-        clients,  # type: ignore[arg-type]
+        clients,
         [_edge('Alice traveled to Rome')],
         _episode(),
         nodes,
@@ -945,46 +997,16 @@ async def test_resolve_extracted_edges_threads_hook(monkeypatch, with_hook):
         assert 'edge_invalidation_hook' not in captured[0]
 
 
-@pytest.mark.parametrize('with_hook', [True, False])
-async def test_dedupe_edges_bulk_threads_hook(monkeypatch, with_hook):
-    captured: list[dict] = []
-
-    async def fake_embeddings(embedder, edges):
-        for edge in edges:
-            edge.fact_embedding = [0.1, 0.2, 0.3]
-
-    async def fake_resolve_extracted_edge(*args, **kwargs):
-        captured.append(kwargs)
-        return args[1], [], []
-
-    monkeypatch.setattr(bulk_utils, 'create_entity_edge_embeddings', fake_embeddings)
-    monkeypatch.setattr(bulk_utils, 'resolve_extracted_edge', fake_resolve_extracted_edge)
-    clients = SimpleNamespace(llm_client=MagicMock(), embedder=MagicMock())
-    hook = PolicyHook() if with_hook else None
-
-    await bulk_utils.dedupe_edges_bulk(
-        clients,  # type: ignore[arg-type]
-        [[_edge('Alice traveled to Rome')]],
-        [(_episode(), [])],
-        [],
-        {},
-        {},
-        **edge_invalidation_kwargs(hook),
-    )
-
-    assert len(captured) == 1
-    if with_hook:
-        assert captured[0].get('edge_invalidation_hook') is hook
-    else:
-        assert 'edge_invalidation_hook' not in captured[0]
-
-
 def _make_full_graphiti(edge_invalidation_hook=None) -> Graphiti:
+    """Build a fully-constructed Graphiti without touching DB/network defaults."""
+    llm_client = Mock(spec=LLMClient)
+    llm_client.max_tokens = 32768
+    llm_client.generate_response = AsyncMock()
     return Graphiti(
         graph_driver=Mock(spec=GraphDriver),
-        llm_client=Mock(spec=LLMClient),
         embedder=Mock(spec=EmbedderClient),
         cross_encoder=Mock(spec=CrossEncoderClient),
+        llm_runtime=make_llm_runtime(llm_client, library=default_chat_prompt_library),
         edge_invalidation_hook=edge_invalidation_hook,
     )
 
@@ -996,99 +1018,7 @@ def test_graphiti_constructor_stores_edge_invalidation_hook():
     assert Graphiti.__new__(Graphiti).edge_invalidation_hook is None
 
 
-async def _run_add_triplet(monkeypatch, graphiti: Graphiti) -> list[dict]:
-    source = EntityNode(name='Alice', group_id=GROUP_ID, labels=['Entity'])
-    target = EntityNode(name='Rome', group_id=GROUP_ID, labels=['Entity'])
-    source.name_embedding = [0.1]
-    target.name_embedding = [0.1]
-    edge = EntityEdge(
-        source_node_uuid=source.uuid,
-        target_node_uuid=target.uuid,
-        name='TRAVELED_TO',
-        group_id=GROUP_ID,
-        fact='Alice traveled to Rome',
-        episodes=[],
-        created_at=FIXED_NOW,
-        fact_embedding=[0.1],
-    )
-    captured: list[dict] = []
-
-    async def fake_resolve_nodes(clients, extracted_nodes, *args, **kwargs):
-        return [extracted_nodes[0]], {}, []
-
-    async def fake_get_node_by_uuid(driver, node_uuid):
-        raise NodeNotFoundError(node_uuid)
-
-    async def fake_get_edge_by_uuid(driver, edge_uuid):
-        raise EdgeNotFoundError(edge_uuid)
-
-    async def fake_search(*args, **kwargs):
-        result = Mock()
-        result.edges = []
-        return result
-
-    async def fake_resolve_extracted_edge(*args, **kwargs):
-        captured.append({'args': args, 'kwargs': kwargs})
-        return edge, [], []
-
-    async def noop(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(graphiti_module.EntityNode, 'get_by_uuid', fake_get_node_by_uuid)
-    monkeypatch.setattr(graphiti_module.EntityEdge, 'get_by_uuid', fake_get_edge_by_uuid)
-    monkeypatch.setattr(graphiti_module.EntityEdge, 'get_between_nodes', AsyncMock(return_value=[]))
-    monkeypatch.setattr(graphiti_module, 'search', fake_search)
-    monkeypatch.setattr(graphiti_module, 'resolve_extracted_edge', fake_resolve_extracted_edge)
-    monkeypatch.setattr(graphiti_module, 'create_entity_edge_embeddings', noop)
-    monkeypatch.setattr(graphiti_module, 'create_entity_node_embeddings', noop)
-    monkeypatch.setattr(graphiti_module, 'add_nodes_and_edges_bulk', noop)
-    monkeypatch.setattr(graphiti_module, 'resolve_extracted_nodes', fake_resolve_nodes)
-
-    await graphiti.add_triplet(source, edge, target)
-    return captured
-
-
-async def test_add_triplet_threads_hook(monkeypatch):
-    hook = PolicyHook()
-    captured = await _run_add_triplet(monkeypatch, _make_full_graphiti(hook))
-    assert len(captured) == 1
-    assert _without_upstream_clients(captured[0]['kwargs']) == {'edge_invalidation_hook': hook}
-
-
-async def test_add_triplet_no_hook_uses_legacy_signature(monkeypatch):
-    captured = await _run_add_triplet(monkeypatch, _make_full_graphiti())
-    assert len(captured) == 1
-    assert _without_upstream_clients(captured[0]['kwargs']) == {}
-
-
-def _without_upstream_clients(kwargs: dict) -> dict:
-    """Upstream 0.31.2 add_triplet always passes ``clients=self.clients``; drop only that."""
-    kwargs = dict(kwargs)
-    assert 'clients' in kwargs
-    del kwargs['clients']
-    return kwargs
-
-
 # --- 11. structural guards ------------------------------------------------------------------
-
-_RESOLVER_CALLS = {
-    'resolve_extracted_edge',
-    'resolve_extracted_edges',
-    'dedupe_edges_bulk',
-    '_apply_temporal_invalidation',
-}
-
-
-def _resolver_calls(path: Path) -> list[ast.Call]:
-    tree = ast.parse(path.read_text(encoding='utf-8'))
-    calls = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            name = func.id if isinstance(func, ast.Name) else getattr(func, 'attr', None)
-            if name in _RESOLVER_CALLS:
-                calls.append(node)
-    return calls
 
 
 def _names_hook(arg: ast.expr, hook_name: str) -> bool:
@@ -1129,26 +1059,6 @@ def test_structural_guard_rejects_wrong_hook_arguments():
         assert _threads(call, 'edge_invalidation_kwargs', 'edge_invalidation_hook')
 
 
-def test_every_resolver_call_in_graphiti_core_threads_the_invalidation_hook():
-    package = Path(__file__).resolve().parents[1] / 'graphiti_core'
-    found = invalidation_threaded = expiry_threaded = 0
-    for path in package.rglob('*.py'):
-        # graphiti_core/ingestion/ is exempt: Graphiti.add_episode and add_episode_bulk raise
-        # ValueError before routing to it when any fork seam is set
-        # (_reject_fork_seams_for_concurrent_ingestion).
-        if 'ingestion' in path.relative_to(package).parts[:1]:
-            continue
-        for call in _resolver_calls(path):
-            found += 1
-            assert _threads(call, 'edge_invalidation_kwargs', 'edge_invalidation_hook'), (
-                f'{path.name}:{call.lineno} does not thread edge_invalidation_hook'
-            )
-            invalidation_threaded += 1
-            expiry_threaded += _threads(call, 'edge_expiry_kwargs', 'edge_expiry_hook')
-    assert found > 0
-    assert invalidation_threaded == expiry_threaded == found
-
-
 def test_no_menhir_imports_in_edge_invalidation_mechanism():
     path = Path(__file__).resolve().parents[1] / 'graphiti_core' / 'edge_invalidation.py'
     tree = ast.parse(path.read_text(encoding='utf-8'))
@@ -1168,7 +1078,8 @@ async def test_concurrent_resolutions_use_their_own_episode():
     class SlowHook:
         async def decide_edge_invalidation(self, context):
             await asyncio.sleep(0)  # force interleaving between the two resolutions
-            recorded.append((context.episode.uuid, context.target_edge.uuid))  # type: ignore[union-attr]
+            assert context.episode is not None
+            recorded.append((context.episode.uuid, context.target_edge.uuid))
             await asyncio.sleep(0)
             return _tier_policy(context)
 
@@ -1182,14 +1093,20 @@ async def test_concurrent_resolutions_use_their_own_episode():
     stored_b, new_b = build()
     results = await asyncio.gather(
         _run(
-            hook, extracted=new_a, existing=[stored_a], contradicted=[0],
+            hook,
+            extracted=new_a,
+            existing=[stored_a],
+            contradicted=[0],
             episode=_episode('episode_a', 'agent-writer'),
         ),
         _run(
-            hook, extracted=new_b, existing=[stored_b], contradicted=[0],
+            hook,
+            extracted=new_b,
+            existing=[stored_b],
+            contradicted=[0],
             episode=_episode('episode_b', 'user-chat'),
         ),
-    )  # fmt: skip
+    )
 
     assert sorted(recorded) == sorted([('episode_a', stored_a.uuid), ('episode_b', stored_b.uuid)])
     assert results[0][1] == []
@@ -1198,13 +1115,13 @@ async def test_concurrent_resolutions_use_their_own_episode():
     assert stored_b.expired_at == FIXED_NOW
 
 
-# --- 13. shared-object interleavings (bulk pass 1) and inverted windows ----------------------
+# --- 13. shared-object interleavings and inverted windows -----------------------------------
 
-N1_VALID = datetime(2026, 1, 1, tzinfo=timezone.utc)
-N1_C1_VALID = datetime(2026, 3, 20, tzinfo=timezone.utc)
-N1_EARLY = datetime(2026, 3, 10, tzinfo=timezone.utc)
-N1_LATE = datetime(2026, 4, 1, tzinfo=timezone.utc)
-SENTINEL = datetime(2026, 5, 5, 5, 5, tzinfo=timezone.utc)
+N1_VALID = datetime(2026, 1, 1, tzinfo=UTC)
+N1_C1_VALID = datetime(2026, 3, 20, tzinfo=UTC)
+N1_EARLY = datetime(2026, 3, 10, tzinfo=UTC)
+N1_LATE = datetime(2026, 4, 1, tzinfo=UTC)
+SENTINEL = datetime(2026, 5, 5, 5, 5, tzinfo=UTC)
 
 
 class SuspendingHook:

@@ -19,24 +19,24 @@ import logging
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from time import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from dotenv import load_dotenv
 from pydantic import BaseModel
-from typing_extensions import LiteralString
 
-from graphiti_core.candidate_filter import CandidateFilterHook
 from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerClient
 from graphiti_core.decorators import handle_multiple_group_ids
 from graphiti_core.driver.driver import GraphDriver
-from graphiti_core.driver.neo4j_driver import Neo4jDriver
-from graphiti_core.edge_expiry import EdgeExpiryHook, edge_expiry_kwargs
-from graphiti_core.edge_invalidation import EdgeInvalidationHook, edge_invalidation_kwargs
+from graphiti_core.driver.operations.episode_node_ops import (
+    get_episode_by_uuid,
+    get_episodes_by_uuids,
+)
+from graphiti_core.edge_expiry import edge_expiry_kwargs
+from graphiti_core.edge_invalidation import edge_invalidation_kwargs
 from graphiti_core.edges import (
+    ENTITY_EDGE_RESERVED_KEYS,
     CommunityEdge,
-    Edge,
     EntityEdge,
     EpisodicEdge,
     HasEpisodeEdge,
@@ -44,60 +44,59 @@ from graphiti_core.edges import (
     create_entity_edge_embeddings,
 )
 from graphiti_core.embedder import EmbedderClient, OpenAIEmbedder
-from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError
+from graphiti_core.errors import EdgeNotFoundError, GroupIdValidationError, NodeNotFoundError
 from graphiti_core.extraction_routing import (
     ExtractionRoute,
     SingleEpisodeExtractionContext,
-    SingleEpisodeExtractionHook,
     SingleEpisodeExtractionResult,
     default_extraction_route,
 )
-from graphiti_core.graph_queries import range_operand
 from graphiti_core.graphiti_types import (
     GraphitiClients,
     generate_prompt_response,
     resolve_prompt_messages,
 )
 from graphiti_core.helpers import (
-    get_default_group_id,
+    default_edge_type_map,
+    parse_db_date,
+    require_group_id,
+    require_group_ids,
     semaphore_gather,
     validate_excluded_entity_types,
-    validate_group_id,
 )
-from graphiti_core.identity_gate import IdentityGateHook
-from graphiti_core.llm_client import LLMClient, LLMRuntime, OpenAIClient
+from graphiti_core.llm_client import LLMClient, LLMRuntime, LLMTransport, OpenAIClient
+from graphiti_core.llm_client.openai_base_client import DEFAULT_MODEL
+from graphiti_core.llm_client.token_tracker import TokenUsageTracker
 from graphiti_core.namespaces import EdgeNamespace, NodeNamespace
-from graphiti_core.node_pre_resolution import NodePreResolutionHook
 from graphiti_core.nodes import (
     CommunityNode,
     EntityNode,
     EpisodeType,
     EpisodicNode,
-    Node,
     SagaNode,
     create_entity_node_embeddings,
 )
-from graphiti_core.prompts import prompt_library
-from graphiti_core.prompts.lib import (
-    ChatPromptLibrary,
-    ensure_prompt_library_wrapped,
-    validate_prompt_library,
-)
 from graphiti_core.prompts.summarize_sagas import SagaSummary
 from graphiti_core.publish_fence import PublishFence, publish_fence_kwargs
-from graphiti_core.search.search import SearchConfig, search
-from graphiti_core.search.search_config import DEFAULT_SEARCH_LIMIT, SearchResults
-from graphiti_core.search.search_config_recipes import (
-    COMBINED_HYBRID_SEARCH_CROSS_ENCODER,
-    EDGE_HYBRID_SEARCH_NODE_DISTANCE,
-    EDGE_HYBRID_SEARCH_RRF,
+from graphiti_core.saga_utils import _validate_saga_group
+from graphiti_core.search.search import search
+from graphiti_core.search.search_config import (
+    DEFAULT_SEARCH_LIMIT,
+    Reranker,
+    SearchMethod,
+    SearchResults,
+    SearchScope,
+    build_search_config,
 )
 from graphiti_core.search.search_filters import SearchFilters
 from graphiti_core.search.search_utils import (
+    DEFAULT_MIN_SCORE,
+    DEFAULT_MMR_LAMBDA,
+    MAX_SEARCH_DEPTH,
     RELEVANT_SCHEMA_LIMIT,
     get_mentioned_nodes,
 )
-from graphiti_core.seeded_uuids import reseed_extraction, seeded_uuid
+from graphiti_core.seeded_uuids import ensure_seeded_uuids_free, reseed_extraction, seeded_uuid
 from graphiti_core.telemetry import capture_event
 from graphiti_core.tracer import Tracer, create_tracer
 from graphiti_core.utils.bulk_utils import (
@@ -114,19 +113,17 @@ from graphiti_core.utils.maintenance.combined_extraction import extract_nodes_an
 from graphiti_core.utils.maintenance.community_operations import (
     build_communities,
     remove_communities,
-    update_community,
 )
-from graphiti_core.utils.maintenance.dedup_helpers import _normalize_string_exact
+from graphiti_core.utils.maintenance.dedup_helpers import normalize_string_exact
 from graphiti_core.utils.maintenance.edge_operations import (
-    _pair_search_filter,
-    _same_pair_edges,
     build_episodic_edges,
     extract_edges,
+    gather_edge_candidates,
     preserved_attributes_kwargs,
-    reconcile_edge_copies,
     resolve_extracted_edge,
     resolve_extracted_edges,
 )
+from graphiti_core.utils.maintenance.entity_type_hierarchy import classify_entity_subtypes
 from graphiti_core.utils.maintenance.graph_data_operations import (
     EPISODE_WINDOW_LEN,
     retrieve_episodes,
@@ -134,10 +131,10 @@ from graphiti_core.utils.maintenance.graph_data_operations import (
 from graphiti_core.utils.maintenance.node_operations import (
     PromptAttributes,
     _extract_entity_summaries_batch,
-    _identity_type_for_node,
     extract_attributes_from_nodes,
     extract_attributes_only_from_nodes,
     extract_nodes,
+    identity_type_for_node,
     resolve_extracted_nodes,
 )
 from graphiti_core.utils.ontology_utils.entity_types_utils import (
@@ -151,20 +148,58 @@ from graphiti_core.utils.text_utils import (
 )
 
 if TYPE_CHECKING:
+    from graphiti_core.candidate_filter import CandidateFilterHook
+    from graphiti_core.edge_expiry import EdgeExpiryHook
+    from graphiti_core.edge_invalidation import EdgeInvalidationHook
+    from graphiti_core.extraction_routing import SingleEpisodeExtractionHook
+    from graphiti_core.identity_gate import IdentityGateHook
     from graphiti_core.ingestion.change_set import ResolutionTrace
     from graphiti_core.ingestion.config import ConcurrentIngestionConfig
     from graphiti_core.ingestion.scheduler import ConcurrentIngestor
+    from graphiti_core.node_pre_resolution import NodePreResolutionHook
 
 logger = logging.getLogger(__name__)
 
-load_dotenv()
+# The hooks. They run only in the serial `add_episode`; every other entry point refuses them
+# (`Graphiti._reject_fork_hooks`). Later hooks join this one list.
+_FORK_HOOK_NAMES = (
+    'identity_gate_hook',
+    'candidate_filter_hook',
+    'node_pre_resolution_hook',
+    'single_episode_extraction_hook',
+    'edge_expiry_hook',
+    'edge_invalidation_hook',
+)
+# Options that are not hooks but are held to the same rule: a truthy value is refused by every
+# entry point other than the serial `add_episode`; a falsy one (empty, False) means "not set".
+_FORK_OPTION_NAMES = ('preserved_edge_attributes', 'batch_edge_dedupe')
+
+
+def reject_fork_hooks(
+    graphiti: Any, operation: str, per_call_options: dict[str, Any] | None = None
+) -> None:
+    """Raise `ValueError` naming `operation` and the hooks or options set on `graphiti`.
+
+    A free function so the scheduler can call it on any object; objects without the
+    attributes (test doubles) have nothing set. `per_call_options` are the per-call
+    parameters of `add_episode` that only the serial path runs; a value of None means unset.
+    Every hook and option that is set is named.
+    """
+    set_names = [name for name in _FORK_HOOK_NAMES if getattr(graphiti, name, None) is not None]
+    set_names += [name for name in _FORK_OPTION_NAMES if getattr(graphiti, name, None)]
+    set_names += [name for name, value in (per_call_options or {}).items() if value is not None]
+    if set_names:
+        raise ValueError(
+            f'{operation} does not support {", ".join(set_names)}; '
+            'the hooks and options run only in serial add_episode'
+        )
+
 
 # Episode text is packed under 100k characters. The assembled prompt adds the
 # existing summary (up to SAGA_SUMMARY_MAX_CHARS), template, and schema on top
 # of that, then shrinks until the full prompt is under 128 KiB. Request 8192
 # output tokens. Persist at most SAGA_SUMMARY_MAX_CHARS.
 SAGA_SUMMARY_MAX_EPISODE_CHARS = 100_000
-SAGA_SUMMARY_MAX_EPISODE_BYTES = SAGA_SUMMARY_MAX_EPISODE_CHARS
 SAGA_SUMMARY_MAX_PROMPT_BYTES = 128 * 1024
 MAX_SAGA_EPISODES_FOR_SUMMARY = 20
 SUMMARY_REBUILD_BATCH_SIZE = 10
@@ -172,9 +207,12 @@ SAGA_SUMMARY_MAX_TOKENS = 8192
 _SAGA_SUMMARY_SCHEMA_WRAPPER = '\n\nRespond with a JSON object in the following format:\n\n'
 
 
-def _validate_saga_group(saga: str | SagaNode | None, group_id: str) -> None:
-    if isinstance(saga, SagaNode) and saga.group_id != group_id:
-        raise ValueError(f'saga {saga.uuid} does not belong to group {group_id}')
+async def _reject_uuid_in_another_group(
+    driver: GraphDriver, label: str, uuid: str, group_id: str
+) -> None:
+    group_ids = await driver.graph_ops.get_group_ids_by_uuid(driver, label, uuid)
+    if any(stored_group_id != group_id for stored_group_id in group_ids):
+        raise GroupIdValidationError(group_id)
 
 
 async def _validate_saga_scope(
@@ -184,8 +222,9 @@ async def _validate_saga_scope(
     if not isinstance(saga, SagaNode):
         return
     try:
-        stored_saga = await SagaNode.get_by_uuid(driver, saga.uuid)
+        stored_saga = await driver.saga_node_ops.get_by_uuid(driver, saga.uuid, group_id)
     except NodeNotFoundError:
+        await _reject_uuid_in_another_group(driver, 'Saga', saga.uuid, group_id)
         return
     if stored_saga.group_id != group_id:
         raise NodeNotFoundError(saga.uuid)
@@ -202,8 +241,7 @@ def select_saga_summary_episodes(
     """Select a contiguous ingestion-time episode batch using a character budget.
 
     Packs oldest-first so last_summarized_at can advance through a backlog.
-    When the oldest episode alone exceeds the budget, truncate it rather than
-    skip, matching Go entity-summary behavior for a single oversized episode.
+    When the oldest episode alone exceeds the budget, truncate it rather than skip it.
     """
     selected: list[tuple[str, datetime | None, datetime]] = []
     selected_chars = 0
@@ -256,6 +294,15 @@ class AddTripletResults(BaseModel):
     edges: list[EntityEdge]
 
 
+def _default_llm_runtime() -> LLMRuntime:
+    client = OpenAIClient()
+    return LLMRuntime(model=LLMTransport(client).model(client.model or DEFAULT_MODEL))
+
+
+# Every field the edge row writes from the edge itself, so naming one preserves nothing.
+_CORE_EDGE_FIELDS = frozenset(EntityEdge.model_fields) | ENTITY_EDGE_RESERVED_KEYS
+
+
 def _preserved_edge_attribute_names(value: Iterable[str] | None) -> frozenset[str]:
     """Validate ``Graphiti(preserved_edge_attributes=...)`` and return it as a frozenset."""
     if value is None:
@@ -264,7 +311,7 @@ def _preserved_edge_attribute_names(value: Iterable[str] | None) -> frozenset[st
         raise TypeError(
             'preserved_edge_attributes must be an iterable of property names, not a string'
         )
-    # Archolith fork (menhir#256): a mapping would silently mean its keys.
+    # A mapping would silently mean its keys.
     if isinstance(value, Mapping):
         raise TypeError('preserved_edge_attributes must be an iterable of names, not a mapping')
     names = list(value)
@@ -275,52 +322,24 @@ def _preserved_edge_attribute_names(value: Iterable[str] | None) -> frozenset[st
                 'surrounding whitespace, '
                 f'got {type(name).__name__} {name!r}'
             )
-    # Core fields are always written from the edge itself, so naming one preserves nothing.
     core = sorted(set(names) & _CORE_EDGE_FIELDS)
     if core:
         raise ValueError(f'preserved_edge_attributes cannot name core edge fields: {core}')
     return frozenset(names)
 
 
-_CORE_EDGE_FIELDS = frozenset(
-    {
-        'uuid',
-        'source_node_uuid',
-        'target_node_uuid',
-        'source_uuid',
-        'target_uuid',
-        'name',
-        'fact',
-        'fact_embedding',
-        'group_id',
-        'episodes',
-        'created_at',
-        'expired_at',
-        'valid_at',
-        'invalid_at',
-        'reference_time',
-    }
-)
-
-
-def _kwargs_if(condition: bool, **kwargs: Any) -> dict[str, Any]:
-    """Keyword arguments to forward only when `condition` holds (typed for pyright)."""
-    return kwargs if condition else {}
-
-
 class Graphiti:
-    # Class-level default so instances that bypass __init__ (subclasses, test
-    # doubles, unpickled-style instances) safely observe "no hook configured" and
-    # keep the legacy no-hook resolver signature; __init__ overrides per instance.
-    single_episode_extraction_hook: SingleEpisodeExtractionHook | None = None
-    identity_gate_hook: IdentityGateHook | None = None
-    candidate_filter_hook: CandidateFilterHook | None = None
-    node_pre_resolution_hook: NodePreResolutionHook | None = None
-    edge_expiry_hook: EdgeExpiryHook | None = None
-    edge_invalidation_hook: EdgeInvalidationHook | None = None
+    # Class defaults, so an object made by `Graphiti.__new__` has no hooks and the option off.
+    identity_gate_hook: 'IdentityGateHook | None' = None
+    candidate_filter_hook: 'CandidateFilterHook | None' = None
+    node_pre_resolution_hook: 'NodePreResolutionHook | None' = None
+    single_episode_extraction_hook: 'SingleEpisodeExtractionHook | None' = None
+    edge_expiry_hook: 'EdgeExpiryHook | None' = None
+    edge_invalidation_hook: 'EdgeInvalidationHook | None' = None
+    batch_edge_dedupe: bool = False
 
-    # Archolith fork (menhir#256): a property, so a later assignment is validated like the
-    # constructor argument; instances that bypass __init__ still read an empty set.
+    # A property, so a later assignment is validated like the constructor argument; an object
+    # that bypasses __init__ reads an empty set.
     @property
     def preserved_edge_attributes(self) -> frozenset[str]:
         return self.__dict__.get('_preserved_edge_attributes', frozenset())
@@ -329,51 +348,37 @@ class Graphiti:
     def preserved_edge_attributes(self, value: Iterable[str] | None) -> None:
         self.__dict__['_preserved_edge_attributes'] = _preserved_edge_attribute_names(value)
 
-    # Upstream reads self.max_coroutines on ingestion paths; same no-init default.
-    max_coroutines: int | None = None
-
     def __init__(
         self,
-        uri: str | None = None,
-        user: str | None = None,
-        password: str | None = None,
-        llm_client: LLMClient | None = None,
+        graph_driver: GraphDriver,
+        *,
         embedder: EmbedderClient | None = None,
         cross_encoder: CrossEncoderClient | None = None,
         store_raw_episode_content: bool = True,
-        graph_driver: GraphDriver | None = None,
         max_coroutines: int | None = None,
         tracer: Tracer | None = None,
         trace_span_prefix: str = 'graphiti',
-        prompt_library: ChatPromptLibrary | None = None,
         llm_runtime: LLMRuntime | None = None,
-        single_episode_extraction_hook: SingleEpisodeExtractionHook | None = None,
-        identity_gate_hook: IdentityGateHook | None = None,
-        candidate_filter_hook: CandidateFilterHook | None = None,
-        node_pre_resolution_hook: NodePreResolutionHook | None = None,
-        edge_expiry_hook: EdgeExpiryHook | None = None,
-        edge_invalidation_hook: EdgeInvalidationHook | None = None,
-        preserved_edge_attributes: Iterable[str] | None = None,
         concurrent_ingestion: 'ConcurrentIngestionConfig | None' = None,
+        identity_gate_hook: 'IdentityGateHook | None' = None,
+        candidate_filter_hook: 'CandidateFilterHook | None' = None,
+        node_pre_resolution_hook: 'NodePreResolutionHook | None' = None,
+        single_episode_extraction_hook: 'SingleEpisodeExtractionHook | None' = None,
+        edge_expiry_hook: 'EdgeExpiryHook | None' = None,
+        edge_invalidation_hook: 'EdgeInvalidationHook | None' = None,
+        preserved_edge_attributes: Iterable[str] | None = None,
+        batch_edge_dedupe: bool = False,
     ):
         """
         Initialize a Graphiti instance.
 
-        This constructor sets up a connection to a graph database and initializes
-        the LLM client for natural language processing tasks.
+        This constructor stores a ready graph driver and an optional LLM runtime.
+        It does not open a database connection.
 
         Parameters
         ----------
-        uri : str
-            The URI of the Neo4j database.
-        user : str
-            The username for authenticating with the Neo4j database.
-        password : str
-            The password for authenticating with the Neo4j database.
-        llm_client : LLMClient | None, optional
-            An instance of LLMClient for natural language processing tasks.
-            If not provided, a default OpenAIClient will be initialized.
-            Cannot be combined with ``llm_runtime``.
+        graph_driver : GraphDriver
+            A ready GraphDriver instance for database operations.
         embedder : EmbedderClient | None, optional
             An instance of EmbedderClient for embedding tasks.
             If not provided, a default OpenAIEmbedder will be initialized.
@@ -382,17 +387,13 @@ class Graphiti:
             If not provided, a default OpenAIRerankerClient will be initialized.
         store_raw_episode_content : bool, optional
             Whether to store the raw content of episodes. Defaults to True.
-        graph_driver : GraphDriver | None, optional
-            An instance of GraphDriver for database operations.
-            If not provided, a default Neo4jDriver will be initialized.
         max_coroutines : int | None, optional
             The maximum number of concurrent operations allowed at each
             `semaphore_gather` call site across the Graphiti ingestion and search
             paths. When set, this value is propagated to all internal
             `semaphore_gather` calls via `GraphitiClients.max_coroutines`, making
             this the recommended way to tune concurrency on a per-instance basis.
-            If not set, the value falls back to the `SEMAPHORE_LIMIT` environment
-            variable (if defined) or the built-in default
+            If not set, the value falls back to the built-in default
             (`DEFAULT_SEMAPHORE_LIMIT`).
 
             Note: this is a per-`semaphore_gather` cap, not a global cap on
@@ -406,8 +407,7 @@ class Graphiti:
             configured. Tune `max_coroutines` with that in mind when sizing for
             tight LLM rate-limits.
 
-            Carve-out: when a `GraphDriver` implements
-            `graph_operations_interface.get_community_clusters`, that path is
+            Carve-out: the Relate `graph_ops.get_community_clusters` path is
             serial inside the driver and does not honour `max_coroutines`.
             Community-build concurrency outside the cluster lookup (LLM
             summarization fan-out) is bounded as documented above.
@@ -415,70 +415,56 @@ class Graphiti:
             An OpenTelemetry tracer instance for distributed tracing. If not provided, tracing is disabled (no-op).
         trace_span_prefix : str, optional
             Prefix to prepend to all span names. Defaults to 'graphiti'.
-        prompt_library : ChatPromptLibrary | None, optional
-            An instance-scoped prompt library used for all LLM prompt construction.
-            If not provided, Graphiti uses its legacy module-level prompt functions.
-            ``self.prompt_library`` and ``self.clients.prompt_library`` remain ``None`` by default.
-            For partial customization, compose overrides with
-            ``create_prompt_library(overrides)`` and pass the result here.
-            Override callables must return ``ChatPrompt``.
-            Cannot be combined with ``llm_runtime``.
         llm_runtime : LLMRuntime | None, optional
-            An opt-in runtime that routes prompts across one or more
-            ``LLMTransport`` instances. It requires a default ``LLMModel``.
-            The runtime owns prompt selection and model routing. It has no
-            ``small_id`` field. ``model_size`` does not select a smaller model
-            on the runtime path. Route lightweight prompts to a smaller model.
-            GLiNER2 does not support per-prompt routing. Cannot be combined
-            with ``llm_client`` or ``prompt_library``.
-        single_episode_extraction_hook : SingleEpisodeExtractionHook | None, optional
-            Optional extension hook invoked before each single-episode
-            extraction in :meth:`add_episode`. See
-            :mod:`graphiti_core.extraction_routing`. When absent, Graphiti uses
-            its default routing: combined extraction for ordinary schemas and
-            the separate path when custom edge schemas are supplied.
-        identity_gate_hook : IdentityGateHook | None, optional
-            Optional extension hook invoked for each valid LLM-proposed node
-            merge during deduplication, allowing the caller to allow or veto
-            the merge. See :mod:`graphiti_core.identity_gate`. When absent,
-            Graphiti performs its ordinary promotion behavior for LLM-proposed
-            merges; deterministic resolution paths are unaffected either way.
-        candidate_filter_hook : CandidateFilterHook | None, optional
-            Optional extension hook invoked for each unique merged dedupe
-            candidate per extracted node, after search results and
-            ``existing_nodes_override`` have been merged and deduplicated and
-            before deterministic exact/fuzzy handling or LLM candidate
-            indexing, allowing the caller to include or exclude the candidate.
-            See :mod:`graphiti_core.candidate_filter`. When absent, Graphiti
-            uses its unfiltered candidate pool; excluded candidates can never
-            be resolved to for that extracted node.
-        node_pre_resolution_hook : NodePreResolutionHook | None, optional
-            Optional extension hook invoked exactly once per extracted node
-            before semantic candidate search, allowing the caller to defer
-            (ordinary resolution) or supply the fully resolved node. See
-            :mod:`graphiti_core.node_pre_resolution`. Pre-resolved nodes are
-            excluded from candidate search, candidate filtering, deterministic
-            similarity, and the dedupe LLM. When absent, Graphiti uses its
-            ordinary resolution path unchanged.
-        edge_expiry_hook : EdgeExpiryHook | None, optional
-            Optional extension hook asked, for each resolved edge that carries its
-            own ``invalid_at``, whether that end expires the edge (upstream) or is
-            the fact's world-time end. See :mod:`graphiti_core.edge_expiry`. When
-            absent, edge expiry is unchanged.
-        edge_invalidation_hook : EdgeInvalidationHook | None, optional
-            Optional extension hook that may veto the invalidation or expiry of an
-            edge (own end, newer candidate, contradiction). See
-            :mod:`graphiti_core.edge_invalidation`. When absent, behavior is unchanged.
-        preserved_edge_attributes : Iterable[str] | None, optional
-            Names of edge properties a caller stores outside Graphiti. On a resolved
-            duplicate they keep their stored values when resolution recomputes or
-            clears attributes, so the edge save does not drop them.
+            The only LLM configuration of Graphiti. The runtime owns the provider
+            clients (``LLMTransport``), the default ``LLMModel``, the per-prompt
+            routes, and the prompt text (``library`` and ``prompt_overrides``).
+            If not provided, Graphiti uses a runtime with a default ``OpenAIClient``
+            and its default model. ``model_size`` does not select a smaller model.
+            Route lightweight prompts to a smaller model. GLiNER2 does not support
+            per-prompt routing.
         concurrent_ingestion : ConcurrentIngestionConfig | None, optional
             The configuration of concurrent ingestion for one graph. With a value,
             ``add_episode`` and ``add_episode_bulk`` run the extraction and the
             resolution of many units of one ``group_id`` at the same time, and they
             commit the units in sequence order. With the default ``None``, the two
             methods run serial ingestion.
+        identity_gate_hook : IdentityGateHook | None, optional
+            Gates each node merge that the dedupe model proposes
+            (see ``graphiti_core.identity_gate``).
+        candidate_filter_hook : CandidateFilterHook | None, optional
+            Removes candidates from the dedupe pool of an extracted node
+            (see ``graphiti_core.candidate_filter``).
+        node_pre_resolution_hook : NodePreResolutionHook | None, optional
+            Resolves an extracted node before any candidate search
+            (see ``graphiti_core.node_pre_resolution``).
+        single_episode_extraction_hook : SingleEpisodeExtractionHook | None, optional
+            Picks the extraction route of a serial ``add_episode`` or supplies the extraction
+            (see ``graphiti_core.extraction_routing``). Unset: two calls, as upstream.
+
+        edge_expiry_hook : EdgeExpiryHook | None, optional
+            Decides whether a resolved edge's own ``invalid_at`` expires it or is a world-time
+            end (see ``graphiti_core.edge_expiry``). Unset: upstream, the edge expires.
+        edge_invalidation_hook : EdgeInvalidationHook | None, optional
+            May veto each expiry or invalidation of an edge with ``KEEP``
+            (see ``graphiti_core.edge_invalidation``). Unset: upstream.
+
+            The six hooks run only in serial ``add_episode``. ``add_episode_bulk``,
+            ``add_triplet`` and concurrent ingestion raise ``ValueError`` when one is set.
+        preserved_edge_attributes : Iterable[str] | None, optional
+            Names of edge properties a caller stores outside Graphiti. When serial
+            ``add_episode`` resolves an edge to a stored duplicate, these keep their stored
+            values while resolution recomputes or clears attributes, so the full-replace
+            edge save does not drop them. Not a hook, but held to the same rule: a non-empty
+            set makes ``add_episode_bulk``, ``add_triplet`` and concurrent ingestion raise
+            ``ValueError``. Core edge fields are rejected. Validated here, before any client
+            is created.
+        batch_edge_dedupe : bool, optional
+            When True, serial ``add_episode`` batches the model decisions of several edges
+            of one episode into one call, adds a temporal prefilter and skips the search
+            for an exact match. Off by default: upstream behavior. Not a hook, but held to
+            the same rule: True makes ``add_episode_bulk``, ``add_triplet`` and concurrent
+            ingestion raise ``ValueError``. Validated here, before any client is created.
 
         Returns
         -------
@@ -486,55 +472,22 @@ class Graphiti:
 
         Notes
         -----
-        This method establishes a connection to a graph database (Neo4j by default) using the provided
-        credentials. It also sets up the LLM client, either using the provided client
-        or by creating a default OpenAIClient.
-
-        The default database name is defined during the driver’s construction. If a different database name
-        is required, it should be specified in the URI or set separately after
-        initialization.
-
-        The OpenAI API key is expected to be set in the environment variables.
-        Make sure to set the OPENAI_API_KEY environment variable before initializing
-        Graphiti if you're using the default OpenAIClient.
+        Graphiti stores the ready ``graph_driver``. Graphiti creates a default
+        ``llm_runtime``, ``embedder``, and ``cross_encoder`` when you do not provide
+        them. The constructor does not open a database connection.
         """
 
-        # Validate before any driver or client is created, so a bad value leaks nothing.
+        # Validate first: a bad option must fail before any client or namespace is created.
+        if not isinstance(batch_edge_dedupe, bool):
+            raise TypeError('batch_edge_dedupe must be a bool')
         preserved_names = _preserved_edge_attribute_names(preserved_edge_attributes)
 
-        if llm_runtime is not None:
-            extras = [
-                name
-                for name, value in (('llm_client', llm_client), ('prompt_library', prompt_library))
-                if value is not None
-            ]
-            if extras:
-                raise ValueError('llm_runtime cannot be combined with: ' + ', '.join(extras) + '.')
-
-        if graph_driver:
-            self.driver = graph_driver
-        else:
-            if uri is None:
-                raise ValueError('uri must be provided when graph_driver is None')
-            self.driver = Neo4jDriver(uri, user, password)
+        self.driver = graph_driver
 
         self.store_raw_episode_content = store_raw_episode_content
         self.max_coroutines = max_coroutines
 
-        self.llm_runtime = llm_runtime
-        if llm_runtime is not None:
-            self.llm_client = llm_runtime.client
-            self.prompt_library = llm_runtime.library
-        else:
-            if llm_client:
-                self.llm_client = llm_client
-            else:
-                self.llm_client = OpenAIClient()
-            if prompt_library is not None:
-                validate_prompt_library(prompt_library)
-                self.prompt_library = ensure_prompt_library_wrapped(prompt_library)
-            else:
-                self.prompt_library = None
+        self.llm_runtime = llm_runtime if llm_runtime is not None else _default_llm_runtime()
 
         if embedder:
             self.embedder = embedder
@@ -548,19 +501,13 @@ class Graphiti:
         # Initialize tracer
         self.tracer = create_tracer(tracer, trace_span_prefix)
 
-        # Set tracer on clients
-        if self.llm_runtime is not None:
-            self.llm_runtime.set_tracer(self.tracer)
-        else:
-            self.llm_client.set_tracer(self.tracer)
+        self.llm_runtime.set_tracer(self.tracer)
 
         self.clients = GraphitiClients(
             driver=self.driver,
-            llm_client=self.llm_client,
             embedder=self.embedder,
             cross_encoder=self.cross_encoder,
             tracer=self.tracer,
-            prompt_library=self.prompt_library,
             llm_runtime=self.llm_runtime,
             max_coroutines=self.max_coroutines,
         )
@@ -570,28 +517,18 @@ class Graphiti:
         self.concurrent_ingestion = concurrent_ingestion
         self._concurrent_ingestor: ConcurrentIngestor | None = None
 
+        self.identity_gate_hook = identity_gate_hook
+        self.candidate_filter_hook = candidate_filter_hook
+        self.node_pre_resolution_hook = node_pre_resolution_hook
+        self.single_episode_extraction_hook = single_episode_extraction_hook
+        self.edge_expiry_hook = edge_expiry_hook
+        self.edge_invalidation_hook = edge_invalidation_hook
+        self.preserved_edge_attributes = preserved_names
+        self.batch_edge_dedupe = batch_edge_dedupe
+
         # Initialize namespace API (graphiti.nodes.entity.save(), etc.)
         self.nodes = NodeNamespace(self.driver, self.embedder)
         self.edges = EdgeNamespace(self.driver, self.embedder)
-
-        # Optional single-episode extraction extension hook (neutral; no policy)
-        self.single_episode_extraction_hook = single_episode_extraction_hook
-
-        # Optional identity-gate extension hook for LLM-proposed node merges (neutral; no policy)
-        self.identity_gate_hook = identity_gate_hook
-
-        # Optional candidate-filter extension hook for dedupe candidate pools (neutral; no policy)
-        self.candidate_filter_hook = candidate_filter_hook
-
-        # Optional node pre-resolution extension hook ahead of dedupe search (neutral; no policy)
-        self.node_pre_resolution_hook = node_pre_resolution_hook
-
-        # Optional edge-expiry extension hook for an edge's own end (neutral; no policy)
-        self.edge_expiry_hook = edge_expiry_hook
-        self.edge_invalidation_hook = edge_invalidation_hook
-
-        # Caller-owned edge properties kept across duplicate resolution (neutral; no policy)
-        self.preserved_edge_attributes = preserved_names
 
         # Capture telemetry event
         self._capture_initialization_telemetry()
@@ -618,10 +555,18 @@ class Graphiti:
             pass
 
     @property
-    def token_tracker(self):
-        """Access the LLM client's token usage tracker.
+    def llm_client(self) -> LLMClient:
+        """The client of the default model of ``llm_runtime``."""
+        return self.llm_runtime.client
 
-        Returns the TokenUsageTracker from the LLM client, which can be used to:
+    @property
+    def token_tracker(self) -> TokenUsageTracker:
+        """Access the token usage tracker of the default model client.
+
+        This property covers only the default model client. Use the runtime clients
+        to access trackers for other models.
+
+        Returns the token tracker, which can be used to:
         - Get token usage by prompt type: tracker.get_usage()
         - Get total usage: tracker.get_total_usage()
         - Print a formatted summary: tracker.print_summary()
@@ -647,8 +592,6 @@ class Graphiti:
             return 'crossencoder'
         elif 'gemini' in class_name:
             return 'gemini'
-        elif 'groq' in class_name:
-            return 'groq'
         # Database providers
         elif 'neo4j' in class_name:
             return 'neo4j'
@@ -661,80 +604,57 @@ class Graphiti:
             return 'unknown'
 
     async def close(self):
-        """
-        Close the connection to the Neo4j database.
+        """Close the graph driver and the configured ingestion state store.
 
-        This method safely closes the driver connection to the Neo4j database.
-        It should be called when the Graphiti instance is no longer needed or
-        when the application is shutting down.
-
-        Parameters
-        ----------
-        self
-
-        Returns
-        -------
-        None
-
-        Notes
-        -----
-        It's important to close the driver connection to release system resources
-        and ensure that all pending transactions are completed or rolled back.
-        This method should be called as part of a cleanup process, potentially
-        in a context manager or a shutdown hook.
+        Call this method when the Graphiti instance is no longer needed.
 
         Example:
-            graphiti = Graphiti(uri, user, password)
-            try:
-                # Use graphiti...
-            finally:
-                graphiti.close()
+            graphiti = Graphiti(graph_driver=graph_driver)
+            await graphiti.close()
         """
-        concurrent_ingestion = getattr(self, 'concurrent_ingestion', None)
+        concurrent_ingestion = self.concurrent_ingestion
         if concurrent_ingestion is not None and concurrent_ingestion.state_store is not None:
             await concurrent_ingestion.state_store.close()
         await self.driver.close()
 
+    def _reject_fork_hooks(
+        self, operation: str, per_call_options: dict[str, Any] | None = None
+    ) -> None:
+        """Raise `ValueError` when a fork hook or option is set and `operation` would not run it.
+
+        Call it before any read, write or model call, so a refused call changes nothing.
+        """
+        reject_fork_hooks(self, operation, per_call_options)
+
+    def _node_hook_kwargs(self, edges: list[EntityEdge] | None = None) -> dict[str, Any]:
+        """The set node hooks as keywords for `resolve_extracted_nodes` (none when unset).
+
+        `edges` are the edges already extracted for the episode (combined route or extraction
+        hook); they go to the two hooks that take edge evidence. `None` (separate route)
+        adds nothing.
+        """
+        kwargs: dict[str, Any] = {}
+        if self.identity_gate_hook is not None:
+            kwargs['identity_gate_hook'] = self.identity_gate_hook
+            if edges is not None:
+                kwargs['identity_gate_edges'] = edges
+        if self.candidate_filter_hook is not None:
+            kwargs['candidate_filter_hook'] = self.candidate_filter_hook
+        if self.node_pre_resolution_hook is not None:
+            kwargs['node_pre_resolution_hook'] = self.node_pre_resolution_hook
+            if edges is not None:
+                kwargs['node_pre_resolution_edges'] = edges
+        return kwargs
+
     def _concurrent_ingestion_enabled(self, group_id: str) -> bool:
         """Return True when a call for the graph must use concurrent ingestion."""
-        # An object that a test made with no call of `__init__` has no configuration.
-        config = getattr(self, 'concurrent_ingestion', None)
+        config = self.concurrent_ingestion
         if config is None:
             return False
         return config.enabled_for_group is None or config.enabled_for_group(group_id)
 
-    def _reject_fork_seams_for_concurrent_ingestion(
-        self,
-        new_episode_uuid: str | None = None,
-        publish_fence: PublishFence | None = None,
-        resolution_trace: 'ResolutionTrace | None' = None,
-        uuid_seed: str | None = None,
-        prompt_attributes: PromptAttributes | None = None,
-    ) -> None:
-        """Raise when a fork seam is in use, because concurrent ingestion does not carry them."""
-        seams = {
-            'new_episode_uuid': new_episode_uuid,
-            'publish_fence': publish_fence,
-            'resolution_trace': resolution_trace,
-            'uuid_seed': uuid_seed,
-            'prompt_attributes': prompt_attributes,
-            'single_episode_extraction_hook': self.single_episode_extraction_hook,
-            'identity_gate_hook': self.identity_gate_hook,
-            'candidate_filter_hook': self.candidate_filter_hook,
-            'node_pre_resolution_hook': self.node_pre_resolution_hook,
-            'edge_expiry_hook': self.edge_expiry_hook,
-            'edge_invalidation_hook': self.edge_invalidation_hook,
-            'preserved_edge_attributes': self.preserved_edge_attributes or None,
-        }
-        used = [name for name, value in seams.items() if value is not None]
-        if used:
-            raise ValueError(
-                'The fork seams are not supported with concurrent ingestion (menhir fork): '
-                + ', '.join(used)
-            )
-
     def _get_concurrent_ingestor(self) -> 'ConcurrentIngestor':
-        ingestor = getattr(self, '_concurrent_ingestor', None)
+        ingestor = self._concurrent_ingestor
         if ingestor is None:
             from graphiti_core.ingestion.scheduler import ConcurrentIngestor
 
@@ -748,7 +668,7 @@ class Graphiti:
         saga_name: str,
         group_id: str,
         created_at: datetime,
-        driver: GraphDriver | None = None,
+        driver: GraphDriver,
     ) -> SagaNode:
         """
         Get an existing saga by name or create a new one.
@@ -770,114 +690,39 @@ class Graphiti:
         SagaNode
             The existing or newly created saga node.
         """
-        driver = driver or self.driver
-
         existing = await self._find_saga(saga_name, group_id, driver=driver)
         if existing is not None:
             return existing
 
         saga = SagaNode(name=saga_name, group_id=group_id, created_at=created_at)
-        await saga.save(driver)
+        await driver.saga_node_ops.save(driver, saga)
         return saga
 
     async def _find_saga(
         self,
         saga_name: str,
         group_id: str,
-        driver: GraphDriver | None = None,
+        driver: GraphDriver,
     ) -> SagaNode | None:
         """Return the saga with the name, or None. The method writes nothing."""
-        from graphiti_core.helpers import parse_db_date
-
-        driver = driver or self.driver
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (s:Saga {name: $name, group_id: $group_id})
-            RETURN s.uuid AS uuid, s.name AS name, s.group_id AS group_id, s.created_at AS created_at,
-                   s.first_episode_uuid AS first_episode_uuid, s.last_episode_uuid AS last_episode_uuid
-            """,
-            name=saga_name,
-            group_id=group_id,
-            routing_='r',
-        )
-
-        if records:
-            record = records[0]
-            return SagaNode(
-                uuid=record['uuid'],
-                name=record['name'],
-                group_id=record['group_id'],
-                created_at=parse_db_date(record['created_at']),  # type: ignore
-                first_episode_uuid=record['first_episode_uuid'],
-                last_episode_uuid=record['last_episode_uuid'],
-            )
-
-        return None
+        return await driver.saga_node_ops.get_by_name(driver, saga_name, group_id)
 
     async def _saga_get_previous_episode_uuid(
         self,
         saga_uuid: str,
         current_episode_uuid: str,
         group_id: str,
-        driver: GraphDriver | None = None,
+        driver: GraphDriver,
     ) -> str | None:
         """Find the most recent episode UUID in a saga, excluding the current one."""
-        driver = driver or self.driver
-
-        if driver.graph_operations_interface:
-            try:
-                previous_episode_uuid = (
-                    await driver.graph_operations_interface.saga_get_previous_episode_uuid(
-                        driver, saga_uuid, current_episode_uuid
-                    )
-                )
-                if previous_episode_uuid is not None:
-                    await EpisodicNode.get_by_uuid(driver, previous_episode_uuid, group_id=group_id)
-                return previous_episode_uuid
-            except NotImplementedError:
-                pass
-
-        records, _, _ = await driver.execute_query(
-            """
-            MATCH (s:Saga {uuid: $saga_uuid, group_id: $group_id})
-                  -[:HAS_EPISODE]->(e:Episodic {group_id: $group_id})
-            WHERE e.uuid <> $current_episode_uuid
-            RETURN e.uuid AS uuid
-            ORDER BY e.valid_at DESC, e.created_at DESC
-            LIMIT 1
-            """,
-            saga_uuid=saga_uuid,
-            current_episode_uuid=current_episode_uuid,
-            group_id=group_id,
-            routing_='r',
+        return await driver.saga_node_ops.get_previous_episode_uuid(
+            driver, saga_uuid, current_episode_uuid, group_id
         )
-        if records:
-            return records[0]['uuid']
-        return None
-
-    async def _saga_get_episode_contents(
-        self,
-        saga_uuid: str,
-        since: datetime | None = None,
-        limit: int = 200,
-        driver: GraphDriver | None = None,
-    ) -> list[tuple[str, datetime | None, datetime]] | None:
-        """Retrieve (content, valid_at, created_at) episodes, using IoC if available."""
-        driver = driver or self.driver
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.saga_get_episode_contents(
-                    driver, saga_uuid, since=since, limit=limit
-                )
-            except NotImplementedError:
-                pass
-        return None
 
     async def summarize_saga(
         self,
         saga_id: str,
-        group_id: str | None = None,
+        group_id: str,
     ) -> SagaNode:
         """Incrementally summarize a saga using only new episodes since the last summary.
 
@@ -905,9 +750,8 @@ class Graphiti:
         ----------
         saga_id : str
             The UUID of the saga to summarize.
-        group_id : str | None
-            If set, the saga must belong to this group or NodeNotFoundError is raised.
-            If None, the lookup does not check the group.
+        group_id : str
+            The group that must contain the saga.
 
         Returns
         -------
@@ -919,13 +763,10 @@ class Graphiti:
         NodeNotFoundError
             If the saga is not found in the selected group.
         """
-        driver = self.driver
-        saga_clients = getattr(self, 'clients', None)
-        if group_id is not None:
-            group_id, driver, saga_clients = self._resolve_request_scope(group_id)
+        group_id, driver, saga_clients = self._resolve_request_scope(group_id)
 
-        saga = await SagaNode.get_by_uuid(driver, saga_id)
-        if group_id is not None and saga.group_id != group_id:
+        saga = await driver.saga_node_ops.get_by_uuid(driver, saga_id, group_id)
+        if saga.group_id != group_id:
             raise NodeNotFoundError(saga_id)
 
         # Fetch only episodes added since the last summary. Cap the window to the same episode
@@ -936,51 +777,15 @@ class Graphiti:
         since = saga.last_summarized_at
         existing_summary = truncate_at_sentence(saga.summary or '', SAGA_SUMMARY_MAX_CHARS)
 
-        # Try IoC interface first, fall back to raw Cypher
-        episodes_data = await self._saga_get_episode_contents(
-            saga_id, since=since, limit=max_episodes, driver=driver
+        records = await driver.saga_node_ops.get_episodes_for_summary(
+            driver, saga_id, group_id, since, max_episodes
         )
-        if episodes_data is None:
-            if since is not None:
-                created_at_operand = cast(
-                    LiteralString, range_operand('e.created_at', driver.provider)
-                )
-                records, _, _ = await driver.execute_query(
-                    """
-                    MATCH (s:Saga {uuid: $saga_uuid})-[:HAS_EPISODE]->(e:Episodic)
-                    WHERE e.group_id = s.group_id AND e.created_at IS NOT NULL AND """
-                    + created_at_operand
-                    + """ > $since
-                    RETURN e.content AS content, e.valid_at AS valid_at, e.created_at AS created_at
-                    ORDER BY e.created_at ASC, e.valid_at ASC
-                    LIMIT $limit
-                    """,
-                    saga_uuid=saga_id,
-                    since=since,
-                    limit=max_episodes,
-                    routing_='r',
-                )
-            else:
-                records, _, _ = await driver.execute_query(
-                    """
-                    MATCH (s:Saga {uuid: $saga_uuid})-[:HAS_EPISODE]->(e:Episodic)
-                    WHERE e.group_id = s.group_id AND e.created_at IS NOT NULL
-                    RETURN e.content AS content, e.valid_at AS valid_at, e.created_at AS created_at
-                    ORDER BY e.created_at ASC, e.valid_at ASC
-                    LIMIT $limit
-                    """,
-                    saga_uuid=saga_id,
-                    limit=max_episodes,
-                    routing_='r',
-                )
-            from graphiti_core.helpers import parse_db_date
-
-            episodes_data = []
-            for r in records:
-                content = r.get('content')
-                created_at = parse_db_date(r.get('created_at'))
-                if content and created_at is not None:
-                    episodes_data.append((content, parse_db_date(r.get('valid_at')), created_at))
+        episodes_data: list[tuple[str, datetime | None, datetime]] = []
+        for r in records:
+            content = r.get('content')
+            created_at = parse_db_date(r.get('created_at'))
+            if content and created_at is not None:
+                episodes_data.append((content, parse_db_date(r.get('valid_at')), created_at))
 
         if not episodes_data:
             saga._summary_episodes_fetched = 0
@@ -1036,7 +841,6 @@ class Graphiti:
                 _saga_summary_messages_utf8_bytes(
                     resolve_prompt_messages(
                         'summarize_sagas.summarize_saga',
-                        prompt_library.summarize_sagas.summarize_saga,
                         context,
                         clients=saga_clients,
                     )
@@ -1070,11 +874,9 @@ class Graphiti:
         context = _prompt_context(episodes_data)
 
         llm_response = await generate_prompt_response(
-            self.llm_client,
+            saga_clients,
             'summarize_sagas.summarize_saga',
-            prompt_library.summarize_sagas.summarize_saga,
             context,
-            clients=saga_clients,
             response_model=SagaSummary,
             max_tokens=SAGA_SUMMARY_MAX_TOKENS,
         )
@@ -1098,43 +900,19 @@ class Graphiti:
                 or new_episode_watermark > saga.last_summarized_episode_valid_at
             ):
                 saga.last_summarized_episode_valid_at = new_episode_watermark
-        await saga.save(driver)
+        await driver.saga_node_ops.save(driver, saga)
 
         logger.info(f'Updated summary for saga {saga_id}')
 
         return saga
 
     async def build_indices_and_constraints(self, delete_existing: bool = False):
-        """
-        Build indices and constraints in the Neo4j database.
+        """Build indexes and constraints for the configured graph database.
 
-        This method sets up the necessary indices and constraints in the Neo4j database
-        to optimize query performance and ensure data integrity for the knowledge graph.
+        The graph driver performs the backend-specific operations.
 
-        Parameters
-        ----------
-        self
-        delete_existing : bool, optional
-            Whether to clear existing indices before creating new ones.
-
-
-        Returns
-        -------
-        None
-
-        Notes
-        -----
-        This method should typically be called once during the initial setup of the
-        knowledge graph or when updating the database schema. It uses the
-        driver's `build_indices_and_constraints` method to perform
-        the actual database operations.
-
-        The specific indices and constraints created depend on the implementation
-        of the driver's `build_indices_and_constraints` method. Refer to the specific
-        driver documentation for details on the exact database schema modifications.
-
-        Caution: Running this method on a large existing database may take some time
-        and could impact database performance during execution.
+        Args:
+            delete_existing: Whether to delete existing indexes before creating them.
         """
         await self.driver.build_indices_and_constraints(delete_existing)
 
@@ -1147,27 +925,25 @@ class Graphiti:
         edge_type_map: dict[tuple[str, str], list[str]],
         edge_types: dict[str, type[BaseModel]] | None,
         custom_extraction_instructions: str | None,
-        clients: GraphitiClients | None = None,
+        clients: GraphitiClients,
     ) -> tuple[
         list[EntityNode], list[EntityEdge] | None, dict[str, list[int]], ExtractionRoute | None
     ]:
-        """Run single-episode extraction via the routing hook and built-in routes.
+        """Extract the nodes (and maybe the edges) of one episode for the serial `add_episode`.
 
-        Returns
-        -------
-        tuple[list[EntityNode], list[EntityEdge] | None, dict[str, list[int]], ExtractionRoute | None]
-            A tuple of (extracted_nodes, extracted_edges_or_None,
-            node_episode_index_map, route_used). ``extracted_edges`` is not
-            ``None`` for the combined and hook-provided routes, meaning the
-            caller must skip ``extract_edges`` and carry these edges into edge
-            resolution. ``route_used`` is ``None`` when the hook supplied the
-            extraction itself.
+        Without `single_episode_extraction_hook` this is upstream: `extract_nodes`, and the
+        edges are extracted later. With the hook, its answer picks the route (`None` means
+        `default_extraction_route`) or is the complete extraction. `classify_entity_subtypes`
+        runs after both built-in routes, not on a hook result.
+
+        Returns (nodes, edges or None, node-to-episode index map, route or None). Edges that
+        are not None are already extracted (`[]` too); `extract_edges` must not run. The route
+        is None when the hook supplied the extraction.
         """
-        clients = clients or self.clients
         hook = self.single_episode_extraction_hook
-        override = None
+        route = ExtractionRoute.SEPARATE
         if hook is not None:
-            override = await hook.extract_single_episode(
+            answer = await hook.extract_single_episode(
                 SingleEpisodeExtractionContext(
                     clients=clients,
                     episode=episode,
@@ -1179,21 +955,25 @@ class Graphiti:
                     custom_extraction_instructions=custom_extraction_instructions,
                 )
             )
-            if override is not None and not isinstance(
-                override, (ExtractionRoute, SingleEpisodeExtractionResult)
-            ):
+            if isinstance(answer, SingleEpisodeExtractionResult):
+                return answer.nodes, answer.edges, answer.node_episode_index_map, None
+            if answer is None:
+                route = default_extraction_route(edge_types)
+            elif isinstance(answer, ExtractionRoute):
+                route = answer
+            else:
                 raise TypeError(
                     'single_episode_extraction_hook must return None, ExtractionRoute, '
-                    f'or SingleEpisodeExtractionResult, got {type(override).__name__}'
+                    f'or SingleEpisodeExtractionResult, got {type(answer).__name__}'
                 )
 
-        if isinstance(override, SingleEpisodeExtractionResult):
-            return override.nodes, override.edges, override.node_episode_index_map, None
-
-        route: ExtractionRoute = override or default_extraction_route(edge_types)
-
+        extracted_edges: list[EntityEdge] | None = None
         if route is ExtractionRoute.COMBINED:
-            nodes, edges, node_episode_index_map = await extract_nodes_and_edges(
+            (
+                extracted_nodes,
+                extracted_edges,
+                node_episode_index_map,
+            ) = await extract_nodes_and_edges(
                 clients,
                 episode,
                 previous_episodes,
@@ -1203,17 +983,25 @@ class Graphiti:
                 edge_types=edge_types,
                 custom_extraction_instructions=custom_extraction_instructions,
             )
-            return nodes, edges, node_episode_index_map, route
-
-        nodes, node_episode_index_map = await extract_nodes(
+        else:
+            extracted_nodes, node_episode_index_map = await extract_nodes(
+                clients,
+                episode,
+                previous_episodes,
+                entity_types,
+                excluded_entity_types,
+                custom_extraction_instructions,
+            )
+        await classify_entity_subtypes(
             clients,
-            episode,
-            previous_episodes,
+            extracted_nodes,
+            [episode],
+            node_episode_index_map,
             entity_types,
-            excluded_entity_types,
             custom_extraction_instructions,
+            excluded_entity_types=excluded_entity_types,
         )
-        return nodes, None, node_episode_index_map, route
+        return extracted_nodes, extracted_edges, node_episode_index_map, route
 
     async def _extract_and_resolve_nodes(
         self,
@@ -1222,6 +1010,7 @@ class Graphiti:
         entity_types: dict[str, type[BaseModel]] | None,
         excluded_entity_types: list[str] | None,
         identity_properties: dict[str, list[str]] | None = None,
+        custom_extraction_instructions: str | None = None,
     ) -> tuple[
         list[EntityNode], dict[str, str], list[tuple[EntityNode, EntityNode]], dict[str, list[int]]
     ]:
@@ -1230,14 +1019,28 @@ class Graphiti:
         primary_episode = episodes[0]
 
         extracted_nodes, node_episode_index_map = await extract_nodes(
-            self.clients, episode, previous_episodes, entity_types, excluded_entity_types
+            self.clients,
+            episode,
+            previous_episodes,
+            entity_types,
+            excluded_entity_types,
+            custom_extraction_instructions,
+        )
+        await classify_entity_subtypes(
+            self.clients,
+            extracted_nodes,
+            episodes,
+            node_episode_index_map,
+            entity_types,
+            custom_extraction_instructions,
+            excluded_entity_types=excluded_entity_types,
         )
 
         if identity_properties:
             identity_nodes = [
                 node
                 for node in extracted_nodes
-                if _identity_type_for_node(node, identity_properties) is not None
+                if identity_type_for_node(node, identity_properties, entity_types) is not None
             ]
         else:
             identity_nodes = []
@@ -1251,25 +1054,14 @@ class Graphiti:
                 validate_shape=False,
             )
 
-        # Hook kwargs are forwarded ONLY when the corresponding hook is configured,
-        # so the no-hook path keeps the legacy resolver signature exactly (compatibility).
-        identity_kwargs: dict[str, Any] = {}
-        if self.identity_gate_hook is not None:
-            identity_kwargs['identity_gate_hook'] = self.identity_gate_hook
-        if self.candidate_filter_hook is not None:
-            identity_kwargs['candidate_filter_hook'] = self.candidate_filter_hook
-        if self.node_pre_resolution_hook is not None:
-            identity_kwargs['node_pre_resolution_hook'] = self.node_pre_resolution_hook
-        if identity_properties:
-            identity_kwargs['identity_properties'] = identity_properties
-
         nodes, uuid_map, duplicates = await resolve_extracted_nodes(
             self.clients,
             extracted_nodes,
             primary_episode,
             previous_episodes,
             entity_types,
-            **identity_kwargs,
+            identity_properties=identity_properties or None,
+            **self._node_hook_kwargs(),
         )
 
         return nodes, uuid_map, duplicates, node_episode_index_map
@@ -1283,7 +1075,8 @@ class Graphiti:
         nodes: list[EntityNode],
         uuid_map: dict[str, str],
         identity_properties: dict[str, list[str]] | None = None,
-        clients: GraphitiClients | None = None,
+        *,
+        clients: GraphitiClients,
         trace: 'ResolutionTrace | None' = None,
         prompt_attributes: PromptAttributes = 'all',
     ) -> None:
@@ -1295,19 +1088,14 @@ class Graphiti:
         so match against them by name first and send only the remainder through
         ``resolve_extracted_nodes``. ``nodes`` and ``uuid_map`` are updated in place.
         """
-        clients = clients or self.clients
-        # Pass `trace` only when it is set, so the serial path makes the calls of today.
-        trace_kwargs: dict[str, Any] = {'trace': trace} if trace is not None else {}
-        if prompt_attributes != 'all':
-            trace_kwargs['prompt_attributes'] = prompt_attributes
-        nodes_by_name = {_normalize_string_exact(node.name): node for node in nodes}
+        nodes_by_name = {normalize_string_exact(node.name): node for node in nodes}
         known_uuids = {node.uuid for node in nodes}
 
         unresolved: list[EntityNode] = []
         for materialized_node in materialized_nodes:
             if materialized_node.uuid in known_uuids:
                 continue
-            existing = nodes_by_name.get(_normalize_string_exact(materialized_node.name))
+            existing = nodes_by_name.get(normalize_string_exact(materialized_node.name))
             if existing is not None:
                 uuid_map[materialized_node.uuid] = existing.uuid
                 continue
@@ -1316,26 +1104,17 @@ class Graphiti:
         if not unresolved:
             return
 
-        # Archolith fork: hook kwargs are forwarded only when the corresponding hook is
-        # configured, so the no-hook path keeps the legacy resolver signature exactly.
-        # Materialized endpoints come from the separate route, which has no edge evidence
-        # at node-resolution time.
-        identity_kwargs: dict[str, Any] = {}
-        if self.identity_gate_hook is not None:
-            identity_kwargs['identity_gate_hook'] = self.identity_gate_hook
-        if self.candidate_filter_hook is not None:
-            identity_kwargs['candidate_filter_hook'] = self.candidate_filter_hook
-        if self.node_pre_resolution_hook is not None:
-            identity_kwargs['node_pre_resolution_hook'] = self.node_pre_resolution_hook
-        if identity_properties:
-            identity_kwargs['identity_properties'] = identity_properties
+        trace_kwargs: dict[str, Any] = {'trace': trace} if trace is not None else {}
+        if prompt_attributes != 'all':
+            trace_kwargs['prompt_attributes'] = prompt_attributes
         resolved_nodes, materialized_uuid_map, _ = await resolve_extracted_nodes(
             clients,
             unresolved,
             episode,
             previous_episodes,
             entity_types,
-            **identity_kwargs,
+            identity_properties=identity_properties or None,
+            **self._node_hook_kwargs(),
             **trace_kwargs,
         )
         uuid_map.update(materialized_uuid_map)
@@ -1359,27 +1138,20 @@ class Graphiti:
         strict_edge_types: bool = False,
         custom_extraction_instructions: str | None = None,
         entity_types: dict[str, type[BaseModel]] | None = None,
-        precomputed_edges: list[EntityEdge] | None = None,
         identity_properties: dict[str, list[str]] | None = None,
-        clients: GraphitiClients | None = None,
+        *,
+        clients: GraphitiClients,
         trace: 'ResolutionTrace | None' = None,
+        precomputed_edges: list[EntityEdge] | None = None,
         uuid_seed: str | None = None,
         prompt_attributes: PromptAttributes = 'all',
     ) -> tuple[list[EntityEdge], list[EntityEdge], list[EntityEdge]]:
-        """Extract edges from episode(s) and resolve against the existing graph.
+        """Extract edges from episode(s) and resolve against existing graph.
 
-        Parameters
-        ----------
-        precomputed_edges : list[EntityEdge] | None
-            Edges already produced for this episode (e.g. by the combined
-            extractor or an extraction hook). When provided, ``extract_edges``
-            is skipped and these edges are carried into resolution directly.
-            They travel as a plain function argument for this single call —
-            there is no module-global or context-local edge cache.
-        clients : GraphitiClients | None
-            Optional request-scoped clients bundle. Defaults to ``self.clients``.
-            Callers pass a per-request bundle so concurrent calls for different
-            group_ids target the correct database (issue #1676).
+        `precomputed_edges` are edges already extracted for the episode (combined route or
+        extraction hook). When it is not None, `[]` included, `extract_edges` is skipped and
+        they go to resolution. Their endpoints are the extracted nodes, so no endpoint is
+        materialized.
 
         Returns
         -------
@@ -1389,15 +1161,14 @@ class Graphiti:
             - invalidated_edges: Edges invalidated by new information
             - new_edges: Only edges that are new to the graph (not duplicates)
         """
-        clients = clients or self.clients
-        trace_kwargs: dict[str, Any] = {'trace': trace} if trace is not None else {}
         episodes = episode if isinstance(episode, list) else [episode]
         primary_episode = episodes[0]
 
+        policy_kwargs: dict[str, Any] = (
+            {'prompt_attributes': prompt_attributes} if prompt_attributes != 'all' else {}
+        )
         materialized_nodes: list[EntityNode] = []
         if precomputed_edges is not None:
-            # Combined/hook edges: endpoints were already materialized onto the extracted
-            # nodes by the extractor, so they went through node resolution.
             extracted_edges = precomputed_edges
         else:
             extracted_edges, materialized_nodes = await extract_edges(
@@ -1412,12 +1183,14 @@ class Graphiti:
                 custom_extraction_instructions,
             )
             if uuid_seed is not None:
-                # Edges and endpoint nodes of the separate route get seeded uuids in list order.
+                # The edges and the endpoints of the separate route get seeded uuids in list
+                # order, before any resolution sees them.
                 reseed_extraction(
-                    uuid_seed,
-                    materialized_nodes,
-                    extracted_edges,
-                    node_kind='endpoint',
+                    uuid_seed, materialized_nodes, extracted_edges, node_kind='endpoint'
+                )
+                # Refuse before any write when a seeded uuid holds a different stored item.
+                await ensure_seeded_uuids_free(
+                    clients.driver, group_id, materialized_nodes, extracted_edges
                 )
 
         # Merge only nodes that extract_edges newly materialized — never the full
@@ -1434,11 +1207,15 @@ class Graphiti:
                 identity_properties=identity_properties,
                 clients=clients,
                 trace=trace,
-                prompt_attributes=prompt_attributes,
+                **policy_kwargs,
             )
 
         edges = resolve_edge_pointers(extracted_edges, uuid_map)
 
+        trace_kwargs: dict[str, Any] = {'trace': trace} if trace is not None else {}
+        batch_dedupe_kwargs: dict[str, Any] = (
+            {'batch_edge_dedupe': True} if self.batch_edge_dedupe else {}
+        )
         resolved_edges, invalidated_edges, new_edges = await resolve_extracted_edges(
             clients,
             edges,
@@ -1446,9 +1223,11 @@ class Graphiti:
             nodes,
             edge_types or {},
             edge_type_map,
+            custom_extraction_instructions=custom_extraction_instructions,
+            **preserved_attributes_kwargs(self.preserved_edge_attributes),
+            **batch_dedupe_kwargs,
             **edge_expiry_kwargs(self.edge_expiry_hook),
             **edge_invalidation_kwargs(self.edge_invalidation_hook),
-            **preserved_attributes_kwargs(self.preserved_edge_attributes),
             **trace_kwargs,
         )
 
@@ -1464,10 +1243,11 @@ class Graphiti:
         saga: str | SagaNode | None = None,
         saga_previous_episode_uuid: str | None = None,
         node_episode_index_map: dict[str, list[int]] | None = None,
-        clients: GraphitiClients | None = None,
+        *,
+        clients: GraphitiClients,
+        uuid_seed: str | None = None,
         publish_fence: PublishFence | None = None,
         previous_episode_uuids: Sequence[str] | None = None,
-        uuid_seed: str | None = None,
     ) -> tuple[list[EpisodicEdge], EpisodicNode]:
         """Process and save episode data to the graph.
 
@@ -1498,12 +1278,13 @@ class Graphiti:
             Optional request-scoped clients bundle. Defaults to ``self.clients``.
             Callers pass a per-request bundle so concurrent calls for different
             group_ids target the correct database (issue #1676).
+        uuid_seed : str | None
+            Optional. Gives the episodic edges seeded uuids (kind ``episodic_edge``).
         publish_fence : PublishFence | None
-            Optional. Runs inside the publish transaction (see
-            :mod:`graphiti_core.publish_fence`) together with ``previous_episode_uuids``,
-            the context episodes the caller actually retrieved.
+            Optional. Runs inside the write transaction (see ``graphiti_core.publish_fence``).
+        previous_episode_uuids : Sequence[str] | None
+            The context episodes that were retrieved; reported to ``publish_fence``.
         """
-        clients = clients or self.clients
         driver = clients.driver
         episodes = episode if isinstance(episode, list) else [episode]
         episode_uuids = [ep.uuid for ep in episodes]
@@ -1560,7 +1341,7 @@ class Graphiti:
                     group_id=group_id,
                     created_at=now,
                 )
-                await next_episode_edge.save(driver)
+                await driver.next_episode_edge_ops.save(driver, next_episode_edge)
 
             # Create HAS_EPISODE edge from saga to the new episode
             has_episode_edge = HasEpisodeEdge(
@@ -1569,13 +1350,13 @@ class Graphiti:
                 group_id=group_id,
                 created_at=now,
             )
-            await has_episode_edge.save(driver)
+            await driver.has_episode_edge_ops.save(driver, has_episode_edge)
 
             # Track first and last episode on the saga node
             if saga_node.first_episode_uuid is None:
                 saga_node.first_episode_uuid = primary_episode.uuid
             saga_node.last_episode_uuid = primary_episode.uuid
-            await saga_node.save(driver)
+            await driver.saga_node_ops.save(driver, saga_node)
 
         return episodic_edges, primary_episode
 
@@ -1590,7 +1371,8 @@ class Graphiti:
         custom_extraction_instructions: str | None = None,
         use_combined_extraction: bool = True,
         identity_properties: dict[str, list[str]] | None = None,
-        clients: GraphitiClients | None = None,
+        *,
+        clients: GraphitiClients,
         trace: 'ResolutionTrace | None' = None,
     ) -> tuple[
         dict[str, list[EntityNode]],
@@ -1598,7 +1380,6 @@ class Graphiti:
         list[list[EntityEdge]],
     ]:
         """Extract nodes and edges from all episodes and deduplicate."""
-        clients = clients or self.clients
         # Extract all nodes and edges for each episode
         extracted_nodes_bulk, extracted_edges_bulk = await extract_nodes_and_edges_bulk(
             clients,
@@ -1612,13 +1393,25 @@ class Graphiti:
             use_combined_extraction=use_combined_extraction,
         )
 
+        for index, (episode, _previous_episodes) in enumerate(episode_context):
+            nodes = extracted_nodes_bulk[index]
+            await classify_entity_subtypes(
+                clients,
+                nodes,
+                [episode],
+                {node.uuid: [0] for node in nodes},
+                entity_types,
+                custom_extraction_instructions,
+                excluded_entity_types=excluded_entity_types,
+            )
+
         if identity_properties:
             extraction_calls = []
             for index, (episode, previous_episodes) in enumerate(episode_context):
                 identity_nodes = [
                     node
                     for node in extracted_nodes_bulk[index]
-                    if _identity_type_for_node(node, identity_properties) is not None
+                    if identity_type_for_node(node, identity_properties, entity_types) is not None
                 ]
                 if identity_nodes:
                     extraction_calls.append(
@@ -1637,27 +1430,14 @@ class Graphiti:
                     max_coroutines=self.max_coroutines,
                 )
 
-        # Dedupe extracted nodes in memory. Hook kwargs are forwarded only when
-        # the corresponding hook is configured, preserving the legacy dedupe
-        # signature otherwise.
-        dedupe_kwargs: dict[str, Any] = {}
-        if self.identity_gate_hook is not None:
-            dedupe_kwargs['identity_gate_hook'] = self.identity_gate_hook
-            dedupe_kwargs['extracted_edges'] = extracted_edges_bulk
-        if self.candidate_filter_hook is not None:
-            dedupe_kwargs['candidate_filter_hook'] = self.candidate_filter_hook
-        if self.node_pre_resolution_hook is not None:
-            dedupe_kwargs['node_pre_resolution_hook'] = self.node_pre_resolution_hook
-            dedupe_kwargs['node_pre_resolution_edges'] = extracted_edges_bulk
-        trace_kwargs: dict[str, Any] = {'trace': trace} if trace is not None else {}
+        # Dedupe extracted nodes in memory
         nodes_by_episode, uuid_map = await dedupe_nodes_bulk(
             clients,
             extracted_nodes_bulk,
             episode_context,
             entity_types,
             identity_properties=identity_properties,
-            **dedupe_kwargs,
-            **trace_kwargs,
+            trace=trace,
         )
 
         return nodes_by_episode, uuid_map, extracted_edges_bulk
@@ -1672,15 +1452,16 @@ class Graphiti:
         edge_type_map: dict[tuple[str, str], list[str]],
         episodes: list[EpisodicNode],
         identity_properties: dict[str, list[str]] | None = None,
-        clients: GraphitiClients | None = None,
+        *,
+        clients: GraphitiClients,
         hydrate: bool = True,
         trace: 'ResolutionTrace | None' = None,
+        custom_extraction_instructions: str | None = None,
     ) -> tuple[list[EntityNode], list[EntityEdge], list[EntityEdge], dict[str, str]]:
         """Resolve nodes and edges against the existing graph.
 
         With ``hydrate=False``, the method does not extract node attributes and summaries.
         """
-        clients = clients or self.clients
         trace_kwargs: dict[str, Any] = {'trace': trace} if trace is not None else {}
         nodes_by_uuid: dict[str, EntityNode] = {
             node.uuid: node for nodes in nodes_by_episode.values() for node in nodes
@@ -1697,44 +1478,19 @@ class Graphiti:
                     nodes_by_episode_unique[episode.uuid].append(node)
                     nodes_uuid_set.add(node.uuid)
 
-        # Resolve nodes. Hook kwargs are forwarded only when the corresponding
-        # hook is configured, preserving the legacy resolver signature otherwise.
-        def _identity_kwargs(edges: list[EntityEdge] | None) -> dict[str, Any]:
-            kwargs: dict[str, Any] = {}
-            if self.identity_gate_hook is not None:
-                kwargs['identity_gate_hook'] = self.identity_gate_hook
-                kwargs['identity_gate_edges'] = edges
-            if self.candidate_filter_hook is not None:
-                kwargs['candidate_filter_hook'] = self.candidate_filter_hook
-            if self.node_pre_resolution_hook is not None:
-                kwargs['node_pre_resolution_hook'] = self.node_pre_resolution_hook
-                kwargs['node_pre_resolution_edges'] = edges
-            return kwargs
-
         # Resolve nodes
         async def resolve_nodes(
             episode: EpisodicNode,
             previous_episodes: list[EpisodicNode],
         ):
             nodes = nodes_by_episode_unique[episode.uuid]
-            if identity_properties:
-                return await resolve_extracted_nodes(
-                    clients,
-                    nodes,
-                    episode,
-                    previous_episodes,
-                    entity_types,
-                    identity_properties=identity_properties,
-                    **_identity_kwargs(edges_by_episode.get(episode.uuid)),
-                    **trace_kwargs,
-                )
             return await resolve_extracted_nodes(
                 clients,
                 nodes,
                 episode,
                 previous_episodes,
                 entity_types,
-                **_identity_kwargs(edges_by_episode.get(episode.uuid)),
+                identity_properties=identity_properties or None,
                 **trace_kwargs,
             )
 
@@ -1766,13 +1522,6 @@ class Graphiti:
             nodes_by_episode_unique[episode_uuid] = updated_nodes
 
         if identity_properties:
-            episodes_by_uuid = {episode.uuid: episode for episode, _ in episode_context}
-            episode_context_indices = {
-                episode.uuid: index for index, (episode, _) in enumerate(episode_context)
-            }
-            previous_episodes_by_uuid = {
-                episode.uuid: previous_episodes for episode, previous_episodes in episode_context
-            }
             mentioning_episodes_by_node_uuid: dict[str, list[EpisodicNode]] = {}
             for episode, _ in episode_context:
                 episode_node_uuids: set[str] = set()
@@ -1789,7 +1538,7 @@ class Graphiti:
                 node = nodes_by_uuid[node_uuid]
                 if (
                     len(mentioning_episodes) > 1
-                    and _identity_type_for_node(node, identity_properties) is not None
+                    and identity_type_for_node(node, identity_properties, entity_types) is not None
                 ):
                     episode_uuids = tuple(episode.uuid for episode in mentioning_episodes)
                     identity_nodes_by_episode_uuids.setdefault(episode_uuids, []).append(node)
@@ -1886,9 +1635,7 @@ class Graphiti:
                     final_hydrated_nodes,
                     edge_types or {},
                     edge_type_map,
-                    **edge_expiry_kwargs(self.edge_expiry_hook),
-                    **edge_invalidation_kwargs(self.edge_invalidation_hook),
-                    **preserved_attributes_kwargs(self.preserved_edge_attributes),
+                    custom_extraction_instructions=custom_extraction_instructions,
                     **trace_kwargs,
                 )
                 for episode in episodes
@@ -1904,9 +1651,6 @@ class Graphiti:
             # result[2] is new_edges - not used in bulk flow since attributes
             # are extracted before edge resolution
 
-        # Episodes resolve in parallel against their own copies of a stored edge; one save.
-        reconcile_edge_copies(resolved_edges, invalidated_edges)
-
         return final_hydrated_nodes, resolved_edges, invalidated_edges, uuid_map
 
     @handle_multiple_group_ids
@@ -1914,10 +1658,11 @@ class Graphiti:
         self,
         reference_time: datetime,
         last_n: int = EPISODE_WINDOW_LEN,
-        group_ids: list[str] | None = None,
         source: EpisodeType | None = None,
         driver: GraphDriver | None = None,
         saga: str | None = None,
+        *,
+        group_ids: list[str],
     ) -> list[EpisodicNode]:
         """
         Retrieve the last n episodic nodes from the graph.
@@ -1931,7 +1676,7 @@ class Graphiti:
             The reference time to retrieve episodes before.
         last_n : int, optional
             The number of episodes to retrieve. Defaults to EPISODE_WINDOW_LEN.
-        group_ids : list[str | None], optional
+        group_ids : list[str]
             The group ids to return data from.
         source : EpisodeType | None, optional
             Filter episodes by source type.
@@ -1945,48 +1690,23 @@ class Graphiti:
         list[EpisodicNode]
             A list of the most recent EpisodicNode objects.
 
-        Notes
-        -----
-        The actual retrieval is performed by the `retrieve_episodes` function
-        from the `graphiti_core.utils` module, unless a saga is specified.
         """
+        group_ids = require_group_ids(group_ids)
         if driver is None:
             driver = self.clients.driver
 
-        if driver.graph_operations_interface:
-            try:
-                return await driver.graph_operations_interface.retrieve_episodes(
-                    driver, reference_time, last_n, group_ids, source, saga
-                )
-            except NotImplementedError:
-                pass
-
         return await retrieve_episodes(driver, reference_time, last_n, group_ids, source, saga)
 
-    def _resolve_request_scope(
-        self, group_id: str | None
-    ) -> tuple[str, GraphDriver, GraphitiClients]:
+    def _resolve_request_scope(self, group_id: str) -> tuple[str, GraphDriver, GraphitiClients]:
         """Resolve the effective ``group_id`` and a request-scoped driver/clients bundle.
 
-        Historically ``add_episode`` / ``add_episode_bulk`` reassigned the shared
-        ``self.driver`` (and ``self.clients.driver``) when a ``group_id`` mapped to a
-        different database. Because those coroutines contain many ``await`` points
-        (LLM calls, embeddings, DB writes), a concurrent call for a *different*
-        ``group_id`` could reassign ``self.driver`` mid-execution, causing the first
-        call's remaining operations to target the wrong database and silently persist
-        episodes under the wrong graph (issue #1676).
-
-        Instead of mutating shared instance state, this returns a per-call driver and a
-        matching ``GraphitiClients`` copy that callers thread through the request. The
-        default-database case reuses the shared instances unchanged (no copy, no clone),
-        preserving existing behaviour for the common single-database deployment.
+        It does not reassign the shared `self.driver`, because a concurrent call for a
+        different `group_id` could then write to the wrong database (issue #1676).
         """
-        if group_id is None:
-            # Use the provider's default group id and the preset database name.
-            return get_default_group_id(self.driver.provider), self.driver, self.clients
-
-        validate_group_id(group_id)
-        if group_id == self.driver._database:
+        group_id = require_group_id(group_id)
+        if group_id == getattr(
+            self.driver, '_database', getattr(self.driver, 'default_group_id', None)
+        ):
             return group_id, self.driver, self.clients
 
         driver = self.driver.clone(database=group_id)
@@ -2000,9 +1720,7 @@ class Graphiti:
         source_description: str,
         reference_time: datetime,
         source: EpisodeType = EpisodeType.message,
-        group_id: str | None = None,
         uuid: str | None = None,
-        update_communities: bool = False,
         entity_types: dict[str, type[BaseModel]] | None = None,
         excluded_entity_types: list[str] | None = None,
         previous_episode_uuids: list[str] | None = None,
@@ -2011,13 +1729,15 @@ class Graphiti:
         custom_extraction_instructions: str | None = None,
         saga: str | SagaNode | None = None,
         saga_previous_episode_uuid: str | None = None,
+        identity_properties: dict[str, list[str]] | None = None,
+        *,
+        group_id: str,
         new_episode_uuid: str | None = None,
         publish_fence: PublishFence | None = None,
-        identity_properties: dict[str, list[str]] | None = None,
         resolution_trace: 'ResolutionTrace | None' = None,
         uuid_seed: str | None = None,
-        prompt_attributes: PromptAttributes = 'all',
         uuid_seed_preserve: Collection[str] | None = None,
+        prompt_attributes: PromptAttributes = 'all',
     ) -> AddEpisodeResults:
         """
         Process an episode and update the graph.
@@ -2037,12 +1757,10 @@ class Graphiti:
             The reference time for the episode.
         source : EpisodeType, optional
             The type of the episode. Defaults to EpisodeType.message.
-        group_id : str | None
+        group_id : str
             An id for the graph partition the episode is a part of.
         uuid : str | None
             Optional uuid of the episode.
-        update_communities : bool
-            Optional. Whether to update communities with new node information
         entity_types : dict[str, BaseModel] | None
             Optional. Dictionary mapping entity type names to their Pydantic model definitions.
         excluded_entity_types : list[str] | None
@@ -2052,6 +1770,10 @@ class Graphiti:
         previous_episode_uuids : list[str] | None
             Optional.  list of episode uuids to use as the previous episodes. If this is not provided,
             the most recent episodes by created_at date will be used.
+        edge_types : dict[str, type[BaseModel]] | None
+            Optional. A dictionary mapping edge type names to Pydantic models.
+        edge_type_map : dict[tuple[str, str], list[str]] | None
+            Optional. A mapping of (source_type, target_type) to allowed edge types.
         custom_extraction_instructions : str | None
             Optional. Custom extraction instructions string to be included in the extract entities and extract edges prompts.
             This allows for additional instructions or context to guide the extraction process.
@@ -2065,53 +1787,46 @@ class Graphiti:
             query to find the most recent episode. Useful for efficiently adding multiple episodes
             to the same saga in sequence. The returned AddEpisodeResults.episode.uuid can be passed
             as this parameter for the next episode.
-        new_episode_uuid : str | None
-            Optional. Names the newly created EpisodicNode. ``uuid`` keeps its meaning (load an
-            existing episode); passing both raises ValueError.
-        publish_fence : PublishFence | None
-            Optional. Hook that runs inside the single publish transaction, before and after the
-            graph writes (see :mod:`graphiti_core.publish_fence`). Raising rolls the whole
-            episode back. Incompatible with ``saga`` and ``update_communities``, which write
-            outside the transaction (ValueError).
         identity_properties : dict[str, list[str]] | None
             Optional. Map entity type names to attribute names that identify entities.
             Graphiti extracts these attributes before node resolution.
+        new_episode_uuid : str | None
+            Optional. The uuid of the new episode. Mutually exclusive with ``uuid`` (ValueError).
+        publish_fence : PublishFence | None
+            Optional. Hooks that run inside the write transaction, around the graph writes (see
+            ``graphiti_core.publish_fence``). Raising rolls the whole episode back on Neo4j; on
+            FalkorDB there is no rollback (see the fence docstring). Cannot be combined with
+            ``saga``, which is written outside the transaction (ValueError).
         resolution_trace : ResolutionTrace | None
-            Optional. Receives what node resolution and edge resolution read: the context
-            episodes, the candidate pools (empty ones too), the exact-name and endpoint
-            lookups, and the edge candidates. Passing it does not change the result.
-            Incompatible with concurrent ingestion (ValueError).
+            Optional. Records the context episodes, the lookups and the candidates that node and
+            edge resolution saw (see ``graphiti_core.ingestion.change_set``).
         uuid_seed : str | None
-            Optional. When set, the uuids of the new nodes and edges of this call derive from the
-            seed and from the position of each item in the extraction order. When None, the
-            uuids are random as before. Incompatible with concurrent ingestion (ValueError).
-        prompt_attributes : 'all' | 'declared'
-            Which stored node attributes the dedupe, attribute and summary prompts show. 'all'
-            (default) shows every stored property. 'declared' shows only the attributes that the
-            entity type model of the node declares, and none for a node without a model.
-            Incompatible with concurrent ingestion unless 'all' (ValueError).
+            Optional. Gives the extracted nodes, edges, materialized endpoints and episodic edges
+            uuids that depend only on the seed and the extraction order, so a repeated run with
+            the same seed and the same extraction has the same uuids. A seed is not reusable for
+            a different extraction: when a seeded uuid is already stored for an entity with a
+            different name or an edge with a different fact, the call raises ValueError before
+            any write (nodes in ``uuid_seed_preserve`` are not checked; edges are compared by
+            fact only).
         uuid_seed_preserve : Collection[str] | None
             Optional, only with ``uuid_seed`` (ValueError otherwise). An extracted node whose uuid
             is in this set keeps it instead of getting a seeded uuid; its position is still
-            counted, so the other seeded uuids do not move. For uuids that an extraction hook
-            assigned on purpose, such as a reserved identity, so that seeding does not undo them.
+            counted, so the other seeded uuids do not move.
+        prompt_attributes : 'all' | 'declared'
+            Which stored node attributes prompts show. ``'declared'`` shows only the attributes
+            that the entity type of the node declares (none for an untyped node). It never
+            changes what is stored. Any other value raises ValueError.
 
         Returns
         -------
-        None
+        AddEpisodeResults
+            The episode and the nodes and edges that Graphiti added or updated.
 
         Notes
         -----
         This method performs several steps including node extraction, edge extraction,
         deduplication, and database updates. It also handles embedding generation
         and edge invalidation.
-
-        Extraction runs through a single combined LLM call by default. Episodes
-        with custom edge schemas (``edge_types``) use the separate
-        ``extract_nodes``/``extract_edges`` path, and a
-        ``single_episode_extraction_hook`` installed at construction time can
-        override the route or supply the extraction itself (see
-        :mod:`graphiti_core.extraction_routing`).
 
         It is recommended to run this method as a background process, such as in a queue.
         It's important that each episode is added sequentially and awaited before adding
@@ -2121,15 +1836,16 @@ class Graphiti:
         Example using FastAPI background tasks:
             @app.post("/add_episode")
             async def add_episode_endpoint(episode_data: EpisodeData):
-                background_tasks.add_task(graphiti.add_episode, **episode_data.dict())
+                background_tasks.add_task(graphiti.add_episode, **episode_data.model_dump())
                 return {"message": "Episode processing started"}
         """
+        # Refuse bad option combinations before any read or model call.
         if uuid is not None and new_episode_uuid is not None:
             raise ValueError('uuid and new_episode_uuid are mutually exclusive')
-        if publish_fence is not None and (saga is not None or update_communities):
+        if publish_fence is not None and saga is not None:
             raise ValueError(
-                'publish_fence cannot be combined with saga or update_communities: '
-                'they write outside the publish transaction'
+                'publish_fence cannot be combined with saga: the saga is written outside '
+                'the fenced transaction'
             )
         if prompt_attributes not in ('all', 'declared'):
             raise ValueError("prompt_attributes must be 'all' or 'declared'")
@@ -2143,37 +1859,35 @@ class Graphiti:
         validate_identity_properties(identity_properties, entity_types)
         validate_excluded_entity_types(excluded_entity_types, entity_types)
 
-        # Resolve a request-scoped driver/clients bundle rather than mutating the
-        # shared ``self.driver``, so concurrent calls for different group_ids cannot
-        # clobber each other's database target mid-execution (issue #1676).
+        # Resolve the driver and clients for this group without changing the shared driver.
         group_id, driver, clients = self._resolve_request_scope(group_id)
+
+        # Asked once: a callable that changes its answer between the two checks below must not
+        # let the fork options pass the refusal and then be dropped by the concurrent route.
+        concurrent_ingestion = self._concurrent_ingestion_enabled(group_id)
+        if concurrent_ingestion:
+            self._reject_fork_hooks(
+                'add_episode with concurrent ingestion',
+                {
+                    'new_episode_uuid': new_episode_uuid,
+                    'publish_fence': publish_fence,
+                    'resolution_trace': resolution_trace,
+                    'uuid_seed': uuid_seed,
+                    'uuid_seed_preserve': uuid_seed_preserve,
+                    'prompt_attributes': None if prompt_attributes == 'all' else prompt_attributes,
+                },
+            )
 
         await _validate_saga_scope(saga, group_id, driver)
         if saga is not None and saga_previous_episode_uuid is not None:
-            await EpisodicNode.get_by_uuid(driver, saga_previous_episode_uuid, group_id=group_id)
+            await get_episode_by_uuid(driver, saga_previous_episode_uuid, group_id=group_id)
 
-        if self._concurrent_ingestion_enabled(group_id):
-            # Fork seams are not supported with concurrent ingestion (fail-closed guard).
-            self._reject_fork_seams_for_concurrent_ingestion(
-                new_episode_uuid,
-                publish_fence,
-                resolution_trace,
-                uuid_seed,
-                prompt_attributes if prompt_attributes != 'all' else None,
-            )
-            if update_communities:
-                raise ValueError(
-                    'update_communities=True has no support in concurrent ingestion. '
-                    'Call build_communities after the ingestion.'
-                )
+        if concurrent_ingestion:
             if uuid is not None:
-                await EpisodicNode.get_by_uuid(driver, uuid, group_id=group_id)
+                await get_episode_by_uuid(driver, uuid, group_id=group_id)
             if previous_episode_uuids is not None:
-                await EpisodicNode.get_by_uuids(
-                    driver,
-                    previous_episode_uuids,
-                    group_id=group_id,
-                    require_all=True,
+                await get_episodes_by_uuids(
+                    driver, previous_episode_uuids, group_id=group_id, require_all=True
                 )
             return await self._get_concurrent_ingestor().add_episode(
                 name=name,
@@ -2206,24 +1920,21 @@ class Graphiti:
                         driver=driver,
                     )
                     if previous_episode_uuids is None
-                    else await EpisodicNode.get_by_uuids(
-                        driver,
-                        previous_episode_uuids,
-                        group_id=group_id,
-                        require_all=True,
+                    else await get_episodes_by_uuids(
+                        driver, previous_episode_uuids, group_id=group_id, require_all=True
                     )
                 )
-                # The context episodes actually used (the parameter above is only the caller's
-                # request), reported to the publish fence.
+                # The context episodes that were retrieved (the parameter above is only the
+                # caller's request); the publish fence gets these.
                 fence_previous_episode_uuids = [ep.uuid for ep in previous_episodes]
                 if resolution_trace is not None:
                     resolution_trace.record_context_episodes(previous_episodes)
 
                 # Get or create episode
-                if uuid is not None:
-                    episode = await EpisodicNode.get_by_uuid(driver, uuid, group_id=group_id)
-                else:
-                    episode = EpisodicNode(
+                episode = (
+                    await get_episode_by_uuid(driver, uuid, group_id=group_id)
+                    if uuid is not None
+                    else EpisodicNode(
                         name=name,
                         group_id=group_id,
                         labels=[],
@@ -2233,20 +1944,13 @@ class Graphiti:
                         created_at=now,
                         valid_at=reference_time,
                     )
-                    if new_episode_uuid is not None:
-                        episode.uuid = new_episode_uuid
-
-                # Create default edge type map
-                edge_type_map_default = (
-                    {('Entity', 'Entity'): list(edge_types.keys())}
-                    if edge_types is not None
-                    else {('Entity', 'Entity'): []}
                 )
+                if uuid is None and new_episode_uuid is not None:
+                    episode.uuid = new_episode_uuid
 
-                # Extract nodes and edges for this episode. By default this is a
-                # single combined LLM call; custom edge schemas fall back to the
-                # separate extract_nodes/extract_edges path, and an installed
-                # extraction hook may force a route or supply the extraction.
+                edge_type_map_default = default_edge_type_map(edge_types)
+
+                # Extract the nodes, and the edges too on the combined and hook routes
                 (
                     extracted_nodes,
                     precomputed_edges,
@@ -2260,10 +1964,12 @@ class Graphiti:
                     edge_type_map or edge_type_map_default,
                     edge_types,
                     custom_extraction_instructions,
-                    clients=clients,
+                    clients,
                 )
                 if uuid_seed is not None:
-                    # Seeded uuids follow the extraction order, not the order of task completion.
+                    # Seeded uuids follow the extraction order, not the order of task
+                    # completion. This is before any identity pass and any resolution, so
+                    # prompts, the trace and the stored records all see the seeded uuids.
                     reseed_extraction(
                         uuid_seed,
                         extracted_nodes,
@@ -2271,22 +1977,16 @@ class Graphiti:
                         node_episode_index_map,
                         preserve=uuid_seed_preserve or (),
                     )
+                    # Refuse before any write when a seeded uuid holds a different stored item.
+                    await ensure_seeded_uuids_free(
+                        driver,
+                        group_id,
+                        extracted_nodes,
+                        precomputed_edges,
+                        preserve=uuid_seed_preserve or (),
+                    )
 
-                # Hook kwargs are forwarded only when the corresponding hook is
-                # configured; identity_properties is always passed, as upstream does.
-                identity_kwargs: dict[str, Any] = {}
-                if self.identity_gate_hook is not None:
-                    identity_kwargs['identity_gate_hook'] = self.identity_gate_hook
-                    identity_kwargs['identity_gate_edges'] = precomputed_edges
-                if self.candidate_filter_hook is not None:
-                    identity_kwargs['candidate_filter_hook'] = self.candidate_filter_hook
-                if self.node_pre_resolution_hook is not None:
-                    identity_kwargs['node_pre_resolution_hook'] = self.node_pre_resolution_hook
-                    identity_kwargs['node_pre_resolution_edges'] = precomputed_edges
-                identity_kwargs['identity_properties'] = identity_properties
-
-                # The seam kwargs are forwarded only when they are set, so the default path
-                # makes the calls of today.
+                # The seam keywords are passed only when set, so the default call is upstream's.
                 trace_kwargs: dict[str, Any] = (
                     {'trace': resolution_trace} if resolution_trace is not None else {}
                 )
@@ -2294,11 +1994,22 @@ class Graphiti:
                     {'prompt_attributes': prompt_attributes} if prompt_attributes != 'all' else {}
                 )
 
+                seed_kwargs: dict[str, Any] = {} if uuid_seed is None else {'uuid_seed': uuid_seed}
+                fence_kwargs: dict[str, Any] = (
+                    {}
+                    if publish_fence is None
+                    else {
+                        'publish_fence': publish_fence,
+                        'previous_episode_uuids': fence_previous_episode_uuids,
+                    }
+                )
+
                 if identity_properties:
                     identity_nodes = [
                         node
                         for node in extracted_nodes
-                        if _identity_type_for_node(node, identity_properties) is not None
+                        if identity_type_for_node(node, identity_properties, entity_types)
+                        is not None
                     ]
                 else:
                     identity_nodes = []
@@ -2319,14 +2030,13 @@ class Graphiti:
                     episode,
                     previous_episodes,
                     entity_types,
-                    **identity_kwargs,
+                    identity_properties=identity_properties,
+                    **self._node_hook_kwargs(precomputed_edges),
                     **trace_kwargs,
                     **policy_kwargs,
                 )
 
-                # Resolve edges, carrying edges already produced by the combined
-                # extractor or hook so extract_edges only runs on the separate
-                # route.
+                # Extract and resolve edges before node attribute extraction
                 (
                     resolved_edges,
                     invalidated_edges,
@@ -2342,12 +2052,12 @@ class Graphiti:
                     uuid_map,
                     custom_extraction_instructions=custom_extraction_instructions,
                     entity_types=entity_types,
-                    precomputed_edges=precomputed_edges,
                     identity_properties=identity_properties,
                     clients=clients,
+                    precomputed_edges=precomputed_edges,
                     **trace_kwargs,
                     **policy_kwargs,
-                    **_kwargs_if(uuid_seed is not None, uuid_seed=uuid_seed),
+                    **seed_kwargs,
                 )
 
                 entity_edges = resolved_edges + invalidated_edges
@@ -2375,34 +2085,9 @@ class Graphiti:
                     saga_previous_episode_uuid,
                     node_episode_index_map,
                     clients=clients,
-                    **_kwargs_if(uuid_seed is not None, uuid_seed=uuid_seed),
-                    **(
-                        {}
-                        if publish_fence is None
-                        else {
-                            'publish_fence': publish_fence,
-                            'previous_episode_uuids': fence_previous_episode_uuids,
-                        }
-                    ),
+                    **seed_kwargs,
+                    **fence_kwargs,
                 )
-
-                # Update communities if requested
-                communities = []
-                community_edges = []
-                if update_communities:
-                    communities, community_edges = await semaphore_gather(
-                        *[
-                            update_community(
-                                driver,
-                                clients.llm_client,
-                                clients.embedder,
-                                node,
-                                clients=clients,
-                            )
-                            for node in nodes
-                        ],
-                        max_coroutines=self.max_coroutines,
-                    )
 
                 end = time()
 
@@ -2422,8 +2107,6 @@ class Graphiti:
                         'previous_episodes.count': len(previous_episodes),
                         'entity_types.count': len(entity_types) if entity_types else 0,
                         'edge_types.count': len(edge_types) if edge_types else 0,
-                        'update_communities': update_communities,
-                        'communities.count': len(communities) if update_communities else 0,
                         'duration_ms': (end - start) * 1000,
                     }
                 )
@@ -2435,8 +2118,8 @@ class Graphiti:
                     episodic_edges=episodic_edges,
                     nodes=hydrated_nodes,
                     edges=entity_edges,
-                    communities=communities,
-                    community_edges=community_edges,
+                    communities=[],
+                    community_edges=[],
                 )
 
             except Exception as e:
@@ -2447,7 +2130,6 @@ class Graphiti:
     async def add_episode_bulk(
         self,
         bulk_episodes: list[RawEpisode],
-        group_id: str | None = None,
         entity_types: dict[str, type[BaseModel]] | None = None,
         excluded_entity_types: list[str] | None = None,
         edge_types: dict[str, type[BaseModel]] | None = None,
@@ -2457,6 +2139,8 @@ class Graphiti:
         saga: str | SagaNode | None = None,
         use_combined_extraction: bool = True,
         identity_properties: dict[str, list[str]] | None = None,
+        *,
+        group_id: str,
     ) -> AddBulkEpisodeResults:
         """
         Process multiple episodes in bulk and update the graph.
@@ -2468,7 +2152,7 @@ class Graphiti:
         ----------
         bulk_episodes : list[RawEpisode]
             A list of RawEpisode objects to be processed and added to the graph.
-        group_id : str | None
+        group_id : str
             An id for the graph partition the episode is a part of.
         entity_types : dict[str, type[BaseModel]] | None
             Optional. A dictionary mapping entity type names to Pydantic models.
@@ -2521,11 +2205,11 @@ class Graphiti:
         ``resolve_extracted_edges`` just like in ``add_episode``, and any invalidated
         edges are persisted alongside the newly resolved ones.
         """
-        if getattr(self, 'concurrent_ingestion', None) is not None:
+        # Serial and concurrent bulk resolve nodes without the hooks, so refuse them up front.
+        self._reject_fork_hooks('add_episode_bulk')
+        if self.concurrent_ingestion is not None:
             concurrent_group_id, concurrent_driver, _ = self._resolve_request_scope(group_id)
             if self._concurrent_ingestion_enabled(concurrent_group_id):
-                # Fork seams are not supported with concurrent ingestion (fail-closed guard).
-                self._reject_fork_seams_for_concurrent_ingestion()
                 await _validate_saga_scope(saga, concurrent_group_id, concurrent_driver)
                 validate_entity_types(entity_types)
                 validate_identity_properties(identity_properties, entity_types)
@@ -2533,7 +2217,7 @@ class Graphiti:
                     episode.uuid for episode in bulk_episodes if episode.uuid is not None
                 ]
                 if episode_uuids:
-                    await EpisodicNode.get_by_uuids(
+                    await get_episodes_by_uuids(
                         concurrent_driver,
                         episode_uuids,
                         group_id=concurrent_group_id,
@@ -2568,15 +2252,10 @@ class Graphiti:
                 group_id, driver, clients = self._resolve_request_scope(group_id)
                 await _validate_saga_scope(saga, group_id, driver)
 
-                # Create default edge type map
-                edge_type_map_default = (
-                    {('Entity', 'Entity'): list(edge_types.keys())}
-                    if edge_types is not None
-                    else {('Entity', 'Entity'): []}
-                )
+                edge_type_map_default = default_edge_type_map(edge_types)
 
                 episodes = [
-                    await EpisodicNode.get_by_uuid(driver, episode.uuid, group_id=group_id)
+                    await get_episode_by_uuid(driver, episode.uuid, group_id=group_id)
                     if episode.uuid is not None
                     else EpisodicNode(
                         name=episode.name,
@@ -2638,12 +2317,7 @@ class Graphiti:
                     clients,
                     extracted_edges_bulk_updated,
                     episode_context,
-                    [],
                     edge_types or {},
-                    edge_type_map or edge_type_map_default,
-                    **edge_expiry_kwargs(self.edge_expiry_hook),
-                    **edge_invalidation_kwargs(self.edge_invalidation_hook),
-                    **preserved_attributes_kwargs(self.preserved_edge_attributes),
                 )
 
                 # Resolve nodes and edges against the existing graph
@@ -2662,6 +2336,7 @@ class Graphiti:
                     episodes,
                     identity_properties=identity_properties,
                     clients=clients,
+                    custom_extraction_instructions=custom_extraction_instructions,
                 )
 
                 # Resolved pointers for episodic edges
@@ -2717,7 +2392,7 @@ class Graphiti:
                                 group_id=group_id,
                                 created_at=now,
                             )
-                            await next_episode_edge.save(driver)
+                            await driver.next_episode_edge_ops.save(driver, next_episode_edge)
 
                         # Create HAS_EPISODE edge from saga to episode
                         has_episode_edge = HasEpisodeEdge(
@@ -2726,7 +2401,7 @@ class Graphiti:
                             group_id=group_id,
                             created_at=now,
                         )
-                        await has_episode_edge.save(driver)
+                        await driver.has_episode_edge_ops.save(driver, has_episode_edge)
 
                         # Update previous_episode_uuid for the next iteration
                         previous_episode_uuid = episode.uuid
@@ -2736,7 +2411,7 @@ class Graphiti:
                         if saga_node.first_episode_uuid is None:
                             saga_node.first_episode_uuid = sorted_episodes[0].uuid
                         saga_node.last_episode_uuid = sorted_episodes[-1].uuid
-                        await saga_node.save(driver)
+                        await driver.saga_node_ops.save(driver, saga_node)
 
                 end = time()
 
@@ -2768,45 +2443,47 @@ class Graphiti:
 
     @handle_multiple_group_ids
     async def build_communities(
-        self, group_ids: list[str] | None = None, driver: GraphDriver | None = None
+        self, group_ids: list[str], driver: GraphDriver | None = None
     ) -> tuple[list[CommunityNode], list[CommunityEdge]]:
         """
         Use a community clustering algorithm to find communities of nodes. Create community nodes summarising
         the content of these communities.
+        Parameters
         ----------
-        group_ids : list[str] | None
-            Optional. Create communities only for the listed group_ids. If blank the entire graph will be used.
+        group_ids : list[str]
+            A non-empty list of group IDs for which to create communities.
+        driver : GraphDriver | None
+            The graph driver to use.
         """
+        group_ids = require_group_ids(group_ids)
         if driver is None:
             driver = self.clients.driver
 
         # Clear existing communities (scoped: only the groups being rebuilt)
         await remove_communities(driver, group_ids=group_ids)
 
-        # Prefer the resolved clients bundle (llm_runtime / prompt_library),
+        # Prefer the resolved clients bundle (llm_runtime),
         # but honor an explicit driver override when provided.
         clients = self.clients
-        if driver is not None and driver is not self.driver:
+        if driver is not self.driver:
             clients = self.clients.model_copy(update={'driver': driver})
         community_nodes, community_edges = await build_communities(
-            clients.driver,
-            clients.llm_client,
+            clients,
             group_ids,
-            clients=clients,
             max_coroutines=self.max_coroutines,
         )
 
         await semaphore_gather(
-            *[node.generate_name_embedding(self.embedder) for node in community_nodes],
+            *[node.generate_name_embedding(clients.embedder) for node in community_nodes],
             max_coroutines=self.max_coroutines,
         )
 
         await semaphore_gather(
-            *[node.save(driver) for node in community_nodes],
+            *[driver.community_node_ops.save(driver, node) for node in community_nodes],
             max_coroutines=self.max_coroutines,
         )
         await semaphore_gather(
-            *[edge.save(driver) for edge in community_edges],
+            *[driver.community_edge_ops.save(driver, edge) for edge in community_edges],
             max_coroutines=self.max_coroutines,
         )
 
@@ -2816,111 +2493,92 @@ class Graphiti:
     async def search(
         self,
         query: str,
+        *,
+        group_ids: list[str],
+        scope: SearchScope | str | Sequence[SearchScope | str] = SearchScope.edges,
+        search_methods: Sequence[SearchMethod | str] | None = None,
+        reranker: Reranker | str = Reranker.rrf,
+        limit: int = DEFAULT_SEARCH_LIMIT,
+        search_filters: SearchFilters | None = None,
         center_node_uuid: str | None = None,
-        group_ids: list[str] | None = None,
-        num_results=DEFAULT_SEARCH_LIMIT,
-        search_filter: SearchFilters | None = None,
+        bfs_origin_node_uuids: list[str] | None = None,
+        mmr_lambda: float = DEFAULT_MMR_LAMBDA,
+        bfs_max_depth: int = MAX_SEARCH_DEPTH,
+        sim_min_score: float = DEFAULT_MIN_SCORE,
+        reranker_min_score: float = 0,
+        query_vector: list[float] | None = None,
         driver: GraphDriver | None = None,
-    ) -> list[EntityEdge]:
-        """
-        Perform a hybrid search on the knowledge graph.
-
-        This method executes a search query on the graph, combining vector and
-        text-based search techniques to retrieve relevant facts, returning the edges as a string.
-
-        This is our basic out-of-the-box search, for more robust results we recommend using our more advanced
-        search method graphiti.search_().
+    ) -> SearchResults:
+        """Search the selected graph scopes with hybrid retrieval.
 
         Parameters
         ----------
         query : str
-            The search query string.
-        center_node_uuid: str, optional
-            Facts will be reranked based on proximity to this node
-        group_ids : list[str | None] | None, optional
-            The graph partitions to return data from.
-        num_results : int, optional
-            The maximum number of results to return. Defaults to 10.
+            The query string.
+        group_ids : list[str]
+            The graph partitions to search. Each group ID must be non-empty, and records saved with
+            an empty group ID before version 1.0 must be moved to a named group before search can
+            find them. On FalkorDB, each group ID selects the graph with that name.
+        scope : SearchScope | str | Sequence[SearchScope | str], optional
+            The scope or scopes to search. The default scope is ``edges``.
+        search_methods : Sequence[SearchMethod | str] | None, optional
+            The search methods to use. When omitted, Graphiti selects the methods for each scope.
+        reranker : Reranker | str, optional
+            The reranker to use for every selected scope.
+        limit : int, optional
+            The maximum number of results for each selected scope.
+        search_filters : SearchFilters | None, optional
+            Filters for the search.
+        center_node_uuid : str | None, optional
+            The center node UUID for the node-distance reranker.
+        bfs_origin_node_uuids : list[str] | None, optional
+            The node UUIDs that start breadth-first search.
+        mmr_lambda : float, optional
+            The MMR diversity value.
+        bfs_max_depth : int, optional
+            The maximum breadth-first search depth.
+        sim_min_score : float, optional
+            The minimum similarity score.
+        reranker_min_score : float, optional
+            The minimum score for reranked results.
+        query_vector : list[float] | None, optional
+            A query embedding to use instead of generating one.
+        driver : GraphDriver | None, optional
+            An internal driver override. The group-id decorator sets this for scoped calls.
 
         Returns
         -------
-        list
-            A list of EntityEdge objects that are relevant to the search query.
+        SearchResults
+            Search results for the selected scopes.
 
-        Notes
-        -----
-        This method uses a SearchConfig with num_episodes set to 0 and
-        num_results set to the provided num_results parameter.
-
-        The search is performed using the current date and time as the reference
-        point for temporal relevance.
         """
-        search_config = (
-            EDGE_HYBRID_SEARCH_RRF if center_node_uuid is None else EDGE_HYBRID_SEARCH_NODE_DISTANCE
+        group_ids = require_group_ids(group_ids)
+        config = build_search_config(
+            scopes=[scope] if isinstance(scope, (SearchScope, str)) else scope,
+            search_methods=search_methods,
+            reranker=reranker,
+            limit=limit,
+            mmr_lambda=mmr_lambda,
+            sim_min_score=sim_min_score,
+            bfs_max_depth=bfs_max_depth,
+            reranker_min_score=reranker_min_score,
+            center_node_uuid=center_node_uuid,
+            bfs_origin_node_uuids=bfs_origin_node_uuids,
         )
-        search_config.limit = num_results
-
-        edges = (
-            await search(
-                self.clients,
-                query,
-                group_ids,
-                search_config,
-                search_filter if search_filter is not None else SearchFilters(),
-                driver=driver,
-                center_node_uuid=center_node_uuid,
-            )
-        ).edges
-
-        return edges
-
-    async def _search(
-        self,
-        query: str,
-        config: SearchConfig,
-        group_ids: list[str] | None = None,
-        center_node_uuid: str | None = None,
-        bfs_origin_node_uuids: list[str] | None = None,
-        search_filter: SearchFilters | None = None,
-    ) -> SearchResults:
-        """DEPRECATED"""
-        return await self.search_(
-            query, config, group_ids, center_node_uuid, bfs_origin_node_uuids, search_filter
-        )
-
-    @handle_multiple_group_ids
-    async def search_(
-        self,
-        query: str,
-        config: SearchConfig = COMBINED_HYBRID_SEARCH_CROSS_ENCODER,
-        group_ids: list[str] | None = None,
-        center_node_uuid: str | None = None,
-        bfs_origin_node_uuids: list[str] | None = None,
-        search_filter: SearchFilters | None = None,
-        driver: GraphDriver | None = None,
-        query_vector: list[float] | None = None,
-    ) -> SearchResults:
-        """search_ (replaces _search) is our advanced search method that returns Graph objects (nodes and edges) rather
-        than a list of facts. This endpoint allows the end user to utilize more advanced features such as filters and
-        different search and reranker methodologies across different layers in the graph.
-
-        For different config recipes refer to search/search_config_recipes.
-        """
-
         return await search(
             self.clients,
             query,
-            group_ids,
-            config,
-            search_filter if search_filter is not None else SearchFilters(),
-            center_node_uuid,
-            bfs_origin_node_uuids,
+            group_ids=group_ids,
+            config=config,
+            search_filter=search_filters,
+            center_node_uuid=center_node_uuid,
+            bfs_origin_node_uuids=bfs_origin_node_uuids,
             query_vector=query_vector,
             driver=driver,
         )
 
     async def get_nodes_and_edges_by_episode(
-        self, episode_uuids: list[str], group_id: str | None = None
+        self, episode_uuids: list[str], group_id: str
     ) -> SearchResults:
         """Get nodes and edges that episodes reference.
 
@@ -2928,30 +2586,24 @@ class Graphiti:
         ----------
         episode_uuids : list[str]
             The episode UUIDs.
-        group_id : str | None
-            If set, episodes must belong to this group or NodeNotFoundError is raised. Only nodes
-            and edges in this group are returned. If None, the method does not check the group of
-            the episode UUIDs. Multi-tenant callers must pass group_id.
+        group_id : str
+            The group that must contain the episode UUIDs. The method returns nodes and edges
+            from this group.
 
         Raises
         ------
         NodeNotFoundError
             If an episode is not found in the selected group.
         """
-        driver = self.driver
-        if group_id is not None:
-            group_id, driver, _ = self._resolve_request_scope(group_id)
+        group_id, driver, _ = self._resolve_request_scope(group_id)
 
-        episodes = await EpisodicNode.get_by_uuids(
-            driver,
-            episode_uuids,
-            group_id=group_id,
-            require_all=group_id is not None,
+        episodes = await get_episodes_by_uuids(
+            driver, episode_uuids, group_id=group_id, require_all=True
         )
 
         edges_list = await semaphore_gather(
             *[
-                EntityEdge.get_by_uuids(driver, episode.entity_edges, group_id=group_id)
+                driver.entity_edge_ops.get_by_uuids(driver, episode.entity_edges, group_id=group_id)
                 for episode in episodes
             ],
             max_coroutines=self.max_coroutines,
@@ -2983,61 +2635,60 @@ class Graphiti:
         Pass ``identity_properties`` to match caller-provided node attributes against
         existing entities. The caller must supply these attributes on the nodes.
         """
+        self._reject_fork_hooks('add_triplet')
+        group_id = require_group_id(edge.group_id)
+        require_group_id(source_node.group_id)
+        require_group_id(target_node.group_id)
+        if source_node.group_id != group_id or target_node.group_id != group_id:
+            raise ValueError('triplet nodes and edge must belong to the same group')
         for value_name, value in (
             ('source node', source_node),
             ('target node', target_node),
             ('episode', episode),
         ):
+            if value is not None:
+                require_group_id(value.group_id)
             if value is not None and value.group_id != edge.group_id:
                 raise ValueError(
                     f'{value_name} {value.uuid} does not belong to group {edge.group_id}'
                 )
+        group_id, driver, clients = self._resolve_request_scope(group_id)
+
         if edge.episodes:
-            await EpisodicNode.get_by_uuids(
-                self.driver,
-                edge.episodes,
-                group_id=edge.group_id,
-                require_all=True,
-            )
+            await get_episodes_by_uuids(driver, edge.episodes, group_id=group_id, require_all=True)
 
         if source_node.name_embedding is None:
-            await source_node.generate_name_embedding(self.embedder)
+            await source_node.generate_name_embedding(clients.embedder)
         if target_node.name_embedding is None:
-            await target_node.generate_name_embedding(self.embedder)
+            await target_node.generate_name_embedding(clients.embedder)
         if edge.fact_embedding is None:
-            await edge.generate_embedding(self.embedder)
+            await edge.generate_embedding(clients.embedder)
 
-        # Hook kwargs are forwarded only when the corresponding hook is configured,
-        # so the no-hook path keeps the legacy resolver signature exactly.
-        # add_triplet has no episode or edge evidence at this boundary.
-        identity_kwargs: dict[str, Any] = {}
-        if self.identity_gate_hook is not None:
-            identity_kwargs['identity_gate_hook'] = self.identity_gate_hook
-        if self.candidate_filter_hook is not None:
-            identity_kwargs['candidate_filter_hook'] = self.candidate_filter_hook
-        if self.node_pre_resolution_hook is not None:
-            identity_kwargs['node_pre_resolution_hook'] = self.node_pre_resolution_hook
-        if identity_properties:
-            identity_kwargs['identity_properties'] = identity_properties
         try:
-            resolved_source = await EntityNode.get_by_uuid(self.driver, source_node.uuid)
+            resolved_source = await driver.entity_node_ops.get_by_uuid(
+                driver, source_node.uuid, group_id
+            )
         except NodeNotFoundError:
+            await _reject_uuid_in_another_group(driver, 'Entity', source_node.uuid, group_id)
             resolved_source_nodes, _, _ = await resolve_extracted_nodes(
-                self.clients,
+                clients,
                 [source_node],
-                **identity_kwargs,
+                identity_properties=identity_properties or None,
             )
             resolved_source = resolved_source_nodes[0]
         if resolved_source.group_id != edge.group_id:
             raise NodeNotFoundError(source_node.uuid)
 
         try:
-            resolved_target = await EntityNode.get_by_uuid(self.driver, target_node.uuid)
+            resolved_target = await driver.entity_node_ops.get_by_uuid(
+                driver, target_node.uuid, group_id
+            )
         except NodeNotFoundError:
+            await _reject_uuid_in_another_group(driver, 'Entity', target_node.uuid, group_id)
             resolved_target_nodes, _, _ = await resolve_extracted_nodes(
-                self.clients,
+                clients,
                 [target_node],
-                **identity_kwargs,
+                identity_properties=identity_properties or None,
             )
             resolved_target = resolved_target_nodes[0]
         if resolved_target.group_id != edge.group_id:
@@ -3070,8 +2721,8 @@ class Graphiti:
         # Check if an edge with this UUID already exists with different source/target nodes.
         # If so, generate a new UUID to create a new edge instead of overwriting.
         try:
-            # Keep this lookup unscoped so the group check catches a foreign edge before MERGE overwrites it.
-            existing_edge = await EntityEdge.get_by_uuid(self.driver, edge.uuid)
+            # Check for a UUID collision within the edge's group.
+            existing_edge = await driver.entity_edge_ops.get_by_uuid(driver, edge.uuid, group_id)
         except EdgeNotFoundError:
             # Edge doesn't exist yet, proceed normally
             pass
@@ -3091,45 +2742,13 @@ class Graphiti:
                     f'Generated new UUID {edge.uuid} to avoid overwriting.'
                 )
 
-        # Duplicate candidates: a hybrid search pre-filtered to edges between
-        # the pair's endpoints (either orientation) -- the backend ranks over
-        # the pair's edges only, never a graph-wide scan. The post-filter
-        # drops self-loops the {a,b}x{a,b} filter admits. Mirrors
-        # resolve_extracted_edges.
-        related_search = await search(
-            self.clients,
-            edge.fact,
-            group_ids=[edge.group_id],
-            config=EDGE_HYBRID_SEARCH_RRF,
-            search_filter=_pair_search_filter(edge),
-            query_vector=edge.fact_embedding,
+        edge_candidates = await gather_edge_candidates(
+            clients,
+            [edge],
+            group_id_filter=True,
+            use_semaphore_gather=False,
         )
-        related_edges = [
-            candidate
-            for candidate in _same_pair_edges(edge, related_search.edges)
-            if candidate.group_id == edge.group_id
-        ]
-        existing_search = await search(
-            self.clients,
-            edge.fact,
-            group_ids=[edge.group_id],
-            config=EDGE_HYBRID_SEARCH_RRF,
-            search_filter=SearchFilters(),
-            query_vector=edge.fact_embedding,
-        )
-        existing_edges = [
-            candidate for candidate in existing_search.edges if candidate.group_id == edge.group_id
-        ]
-        # Keep edges that are already duplicate candidates out of the
-        # invalidation list so the LLM is not shown the same fact under two
-        # indices. Mirrors resolve_extracted_edges' overlap dedup.
-        related_uuids = {related_edge.uuid for related_edge in related_edges}
-        # Archolith fork: an update by an existing uuid never meets its own stored copy as an
-        # invalidation candidate; two copies with different facts would reach the save, and the
-        # last row would win (menhir#251).
-        existing_edges = [
-            e for e in existing_edges if e.uuid not in related_uuids and e.uuid != edge.uuid
-        ]
+        related_edges, existing_edges = edge_candidates[0]
 
         dedupe_episode = (
             episode
@@ -3145,58 +2764,50 @@ class Graphiti:
             )
         )
         resolved_edge, invalidated_edges, _ = await resolve_extracted_edge(
-            self.llm_client,
+            clients,
             edge,
             related_edges,
             existing_edges,
             dedupe_episode,
             None,
-            **edge_expiry_kwargs(self.edge_expiry_hook),
-            **edge_invalidation_kwargs(self.edge_invalidation_hook),
-            **preserved_attributes_kwargs(self.preserved_edge_attributes),
-            clients=self.clients,
         )
 
         edges: list[EntityEdge] = [resolved_edge] + invalidated_edges
         if any(candidate.group_id != edge.group_id for candidate in edges):
             raise ValueError('triplet resolution crossed the requested group boundary')
 
-        await create_entity_edge_embeddings(self.embedder, edges)
-        await create_entity_node_embeddings(self.embedder, nodes)
+        await create_entity_edge_embeddings(clients.embedder, edges)
+        await create_entity_node_embeddings(clients.embedder, nodes)
 
-        await add_nodes_and_edges_bulk(self.driver, [], [], nodes, edges, self.embedder)
+        await add_nodes_and_edges_bulk(driver, [], [], nodes, edges, clients.embedder)
         return AddTripletResults(edges=edges, nodes=nodes)
 
-    async def remove_episode(self, episode_uuid: str, group_id: str | None = None):
+    async def remove_episode(self, episode_uuid: str, group_id: str):
         """Remove an episode and its related nodes and edges.
 
         Parameters
         ----------
         episode_uuid : str
             The episode UUID.
-        group_id : str | None
-            If set, the episode must belong to this group or NodeNotFoundError is raised. Only nodes
-            and edges in this group are changed or deleted. If None, the method does not check the
-            group of the episode UUID. Multi-tenant callers must pass group_id.
+        group_id : str
+            The group that must contain the episode. The method changes or deletes data in this
+            group.
 
         Raises
         ------
         NodeNotFoundError
             If the episode is not found in the selected group.
         """
-        driver = self.driver
-        clients = self.clients
-        if group_id is not None:
-            group_id, driver, clients = self._resolve_request_scope(group_id)
+        group_id, driver, clients = self._resolve_request_scope(group_id)
 
         # Find the episode to be deleted
-        episode = await EpisodicNode.get_by_uuid(driver, episode_uuid, group_id=group_id)
+        episode = await get_episode_by_uuid(driver, episode_uuid, group_id=group_id)
         group_id = episode.group_id
 
         # Find edges mentioned by the episode
         edges = [
             edge
-            for edge in await EntityEdge.get_by_uuids(
+            for edge in await driver.entity_edge_ops.get_by_uuids(
                 driver, episode.entity_edges, group_id=group_id
             )
             if edge.group_id == group_id
@@ -3222,34 +2833,34 @@ class Graphiti:
         # We should delete all nodes that are only mentioned in the deleted episode
         nodes_to_delete: list[EntityNode] = []
         for node in nodes:
-            query: LiteralString = (
-                'MATCH (e:Episodic {group_id: $group_id})-[:MENTIONS]->'
-                '(n:Entity {uuid: $uuid, group_id: $group_id}) '
-                'RETURN count(*) AS episode_count'
+            episode_count = await driver.entity_node_ops.get_episode_mention_count(
+                driver, node.uuid, group_id
             )
-            records, _, _ = await driver.execute_query(
-                query, uuid=node.uuid, group_id=group_id, routing_='r'
-            )
-
-            for record in records:
-                if record['episode_count'] == 1:
-                    nodes_to_delete.append(node)
+            if episode_count == 1:
+                nodes_to_delete.append(node)
 
         deleted_node_uuids = {node.uuid for node in nodes_to_delete}
         surviving_nodes = [node for node in nodes if node.uuid not in deleted_node_uuids]
 
         for edge in edges_to_update:
-            await edge.load_fact_embedding(driver)
-            await edge.save(driver)
+            edge_ops = driver.entity_edge_ops
+            await edge_ops.load_embeddings(driver, edge, edge.group_id)
+            await edge_ops.save(driver, edge)
 
-        await Edge.delete_by_uuids(driver, [edge.uuid for edge in edges_to_delete])
-        await Node.delete_by_uuids(driver, [node.uuid for node in nodes_to_delete])
-        await episode.delete(driver)
+        await driver.entity_edge_ops.delete_by_uuids(
+            driver, [edge.uuid for edge in edges_to_delete], group_id
+        )
+        await driver.entity_node_ops.delete_by_uuids(
+            driver, [node.uuid for node in nodes_to_delete], group_id
+        )
+        await driver.episode_node_ops.delete(driver, episode)
 
         async def rebuild_node_summary(node: EntityNode) -> None:
             old_summary = node.summary
             try:
-                episodes = await EpisodicNode.get_by_entity_node_uuid(driver, node.uuid)
+                episodes = await driver.episode_node_ops.get_by_entity_node_uuid(
+                    driver, node.uuid, group_id
+                )
                 remaining_episodes = sorted(
                     [
                         remaining
@@ -3264,17 +2875,16 @@ class Graphiti:
                         batch_start : batch_start + SUMMARY_REBUILD_BATCH_SIZE
                     ]
                     await _extract_entity_summaries_batch(
-                        clients.llm_client,
+                        clients,
                         [node],
                         episode_batch,
-                        None,
-                        None,
-                        {},
+                        previous_episodes=None,
+                        edges_by_node={},
                         skip_fact_appending=True,
-                        clients=clients,
                     )
-                await node.load_name_embedding(driver)
-                await node.save(driver)
+                node_ops = driver.entity_node_ops
+                await node_ops.load_embeddings(driver, node, node.group_id)
+                await node_ops.save(driver, node)
             except Exception:
                 node.summary = old_summary
                 logger.exception(
