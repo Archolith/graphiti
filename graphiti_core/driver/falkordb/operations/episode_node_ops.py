@@ -197,7 +197,7 @@ class FalkorEpisodeNodeOperations(EpisodeNodeOperations):
                     all_episodes = all_episodes[:limit]
                 return all_episodes
 
-        cursor_clause = 'AND e.uuid < $uuid' if uuid_cursor else ''
+        cursor_clause = 'AND toString(e.uuid) < $uuid' if uuid_cursor else ''
         limit_clause = 'LIMIT $limit' if limit is not None else ''
         query = (
             """
@@ -251,7 +251,7 @@ class FalkorEpisodeNodeOperations(EpisodeNodeOperations):
             query = (
                 """
                 MATCH (s:Saga {name: $saga_name, group_id: $group_id})-[:HAS_EPISODE]->(e:Episodic)
-                WHERE e.valid_at <= $reference_time
+                WHERE toString(e.valid_at) <= $reference_time
                 """
                 + source_clause
                 + """
@@ -277,7 +277,7 @@ class FalkorEpisodeNodeOperations(EpisodeNodeOperations):
             query = (
                 """
                 MATCH (e:Episodic)
-                WHERE e.valid_at <= $reference_time
+                WHERE toString(e.valid_at) <= $reference_time
                 """
                 + group_clause
                 + source_clause

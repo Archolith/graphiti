@@ -33,6 +33,7 @@ from graphiti_core.driver.driver import (
 )
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.errors import NodeNotFoundError
+from graphiti_core.graph_queries import range_operand
 from graphiti_core.helpers import (
     SAFE_CYPHER_IDENTIFIER_PATTERN,
     get_default_group_id,
@@ -437,7 +438,9 @@ class EpisodicNode(Node):
             except NotImplementedError:
                 pass
 
-        cursor_query: LiteralString = 'AND e.uuid < $uuid' if uuid_cursor else ''
+        cursor_query: str = (
+            f'AND {range_operand("e.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
+        )
         limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
 
         records, _, _ = await driver.execute_query(
@@ -768,7 +771,9 @@ class EntityNode(Node):
             except NotImplementedError:
                 pass
 
-        cursor_query: LiteralString = 'AND n.uuid < $uuid' if uuid_cursor else ''
+        cursor_query: str = (
+            f'AND {range_operand("n.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
+        )
         limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
         with_embeddings_query: LiteralString = (
             """,
@@ -954,7 +959,9 @@ class CommunityNode(Node):
             except NotImplementedError:
                 pass
 
-        cursor_query: LiteralString = 'AND c.uuid < $uuid' if uuid_cursor else ''
+        cursor_query: str = (
+            f'AND {range_operand("c.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
+        )
         limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
 
         records, _, _ = await driver.execute_query(
@@ -1118,7 +1125,9 @@ class SagaNode(Node):
             except NotImplementedError:
                 pass
 
-        cursor_query: LiteralString = 'AND s.uuid < $uuid' if uuid_cursor else ''
+        cursor_query: str = (
+            f'AND {range_operand("s.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
+        )
         limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
 
         records, _, _ = await driver.execute_query(

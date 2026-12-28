@@ -21,6 +21,7 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
 from graphiti_core.driver.driver import GraphProvider
+from graphiti_core.graph_queries import range_operand
 from graphiti_core.helpers import validate_node_labels
 
 
@@ -107,13 +108,18 @@ def node_search_filter_query_constructor(
 
 
 def date_filter_query_constructor(
-    value_name: str, param_name: str, operator: ComparisonOperator
+    value_name: str,
+    param_name: str,
+    operator: ComparisonOperator,
+    provider: GraphProvider | None = None,
 ) -> str:
     query = '(' + value_name + ' '
 
     if operator == ComparisonOperator.is_null or operator == ComparisonOperator.is_not_null:
         query += operator.value + ')'
     else:
+        if provider is not None:
+            query = '(' + range_operand(value_name, provider) + ' '
         query += operator.value + ' ' + param_name + ')'
 
     return query
@@ -165,7 +171,10 @@ def edge_search_filter_query_constructor(
 
             and_filters = [
                 date_filter_query_constructor(
-                    'e.valid_at', f'$valid_at_{j}', date_filter.comparison_operator
+                    'e.valid_at',
+                    f'$valid_at_{j}',
+                    date_filter.comparison_operator,
+                    provider,
                 )
                 for j, date_filter in enumerate(or_list)
             ]
@@ -196,7 +205,10 @@ def edge_search_filter_query_constructor(
 
             and_filters = [
                 date_filter_query_constructor(
-                    'e.invalid_at', f'$invalid_at_{j}', date_filter.comparison_operator
+                    'e.invalid_at',
+                    f'$invalid_at_{j}',
+                    date_filter.comparison_operator,
+                    provider,
                 )
                 for j, date_filter in enumerate(or_list)
             ]
@@ -227,7 +239,10 @@ def edge_search_filter_query_constructor(
 
             and_filters = [
                 date_filter_query_constructor(
-                    'e.created_at', f'$created_at_{j}', date_filter.comparison_operator
+                    'e.created_at',
+                    f'$created_at_{j}',
+                    date_filter.comparison_operator,
+                    provider,
                 )
                 for j, date_filter in enumerate(or_list)
             ]
@@ -258,7 +273,10 @@ def edge_search_filter_query_constructor(
 
             and_filters = [
                 date_filter_query_constructor(
-                    'e.expired_at', f'$expired_at_{j}', date_filter.comparison_operator
+                    'e.expired_at',
+                    f'$expired_at_{j}',
+                    date_filter.comparison_operator,
+                    provider,
                 )
                 for j, date_filter in enumerate(or_list)
             ]

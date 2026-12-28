@@ -19,7 +19,7 @@ import logging
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from time import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from dotenv import load_dotenv
@@ -52,6 +52,7 @@ from graphiti_core.extraction_routing import (
     SingleEpisodeExtractionResult,
     default_extraction_route,
 )
+from graphiti_core.graph_queries import range_operand
 from graphiti_core.graphiti_types import (
     GraphitiClients,
     generate_prompt_response,
@@ -941,10 +942,15 @@ class Graphiti:
         )
         if episodes_data is None:
             if since is not None:
+                created_at_operand = cast(
+                    LiteralString, range_operand('e.created_at', driver.provider)
+                )
                 records, _, _ = await driver.execute_query(
                     """
                     MATCH (s:Saga {uuid: $saga_uuid})-[:HAS_EPISODE]->(e:Episodic)
-                    WHERE e.group_id = s.group_id AND e.created_at IS NOT NULL AND e.created_at > $since
+                    WHERE e.group_id = s.group_id AND e.created_at IS NOT NULL AND """
+                    + created_at_operand
+                    + """ > $since
                     RETURN e.content AS content, e.valid_at AS valid_at, e.created_at AS created_at
                     ORDER BY e.created_at ASC, e.valid_at ASC
                     LIMIT $limit

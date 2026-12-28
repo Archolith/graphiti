@@ -169,7 +169,7 @@ class FalkorNextEpisodeEdgeOperations(NextEpisodeEdgeOperations):
                     all_edges = all_edges[:limit]
                 return all_edges
 
-        cursor_clause = 'AND e.uuid < $uuid' if uuid_cursor else ''
+        cursor_clause = 'AND toString(e.uuid) < $uuid' if uuid_cursor else ''
         limit_clause = 'LIMIT $limit' if limit is not None else ''
         query = (
             """

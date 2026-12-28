@@ -29,6 +29,7 @@ from typing_extensions import LiteralString
 from graphiti_core.driver.driver import GraphDriver, GraphProvider
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.errors import EdgeNotFoundError, GroupsEdgesNotFoundError
+from graphiti_core.graph_queries import range_operand
 from graphiti_core.helpers import parse_db_date
 from graphiti_core.models.edges.edge_db_queries import (
     COMMUNITY_EDGE_RETURN,
@@ -200,7 +201,9 @@ class EpisodicEdge(Edge):
             except NotImplementedError:
                 pass
 
-        cursor_query: LiteralString = 'AND e.uuid < $uuid' if uuid_cursor else ''
+        cursor_query: str = (
+            f'AND {range_operand("e.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
+        )
         limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
 
         records, _, _ = await driver.execute_query(
@@ -508,7 +511,9 @@ class EntityEdge(Edge):
             except NotImplementedError:
                 pass
 
-        cursor_query: LiteralString = 'AND e.uuid < $uuid' if uuid_cursor else ''
+        cursor_query: str = (
+            f'AND {range_operand("e.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
+        )
         limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
         with_embeddings_query: LiteralString = (
             """,
@@ -662,7 +667,9 @@ class CommunityEdge(Edge):
             except NotImplementedError:
                 pass
 
-        cursor_query: LiteralString = 'AND e.uuid < $uuid' if uuid_cursor else ''
+        cursor_query: str = (
+            f'AND {range_operand("e.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
+        )
         limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
 
         records, _, _ = await driver.execute_query(
@@ -795,7 +802,9 @@ class HasEpisodeEdge(Edge):
             except NotImplementedError:
                 pass
 
-        cursor_query: LiteralString = 'AND e.uuid < $uuid' if uuid_cursor else ''
+        cursor_query: str = (
+            f'AND {range_operand("e.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
+        )
         limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
 
         records, _, _ = await driver.execute_query(
@@ -930,7 +939,9 @@ class NextEpisodeEdge(Edge):
             except NotImplementedError:
                 pass
 
-        cursor_query: LiteralString = 'AND e.uuid < $uuid' if uuid_cursor else ''
+        cursor_query: str = (
+            f'AND {range_operand("e.uuid", driver.provider)} < $uuid' if uuid_cursor else ''
+        )
         limit_query: LiteralString = 'LIMIT $limit' if limit is not None else ''
 
         records, _, _ = await driver.execute_query(

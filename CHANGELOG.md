@@ -5,6 +5,19 @@ This file covers the Archolith maintenance fork published as
 The package still imports as `graphiti_core`. For the upstream project's release
 history, see [getzep/graphiti](https://github.com/getzep/graphiti/releases).
 
+## Unreleased
+
+### Fixed
+
+FalkorDB range comparisons on range-indexed text properties. Label: `upstream bug fix`.
+
+- On FalkorDB, `<`/`<=` on a range-indexed text property (dates and uuids are stored as text)
+  returned extra rows, and `>`/`>=` could return nothing. This affected episode retrieval by
+  reference time (so later episodes could reach the model as previous context), date search
+  filters, uuid cursor pagination and the saga summary's "since" window.
+- These comparisons now use `toString()` on FalkorDB only, so other backends' queries are
+  unchanged. No index or data change is needed.
+
 ## 0.32.1.post6 — 2026-12-27
 
 [Source tag](https://github.com/Archolith/graphiti/tree/v0.32.1.post6) ·
