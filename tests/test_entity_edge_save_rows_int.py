@@ -25,6 +25,9 @@ pytestmark = pytest.mark.skipif(not URI, reason='GRAPHITI_SAVE_TEST_NEO4J_URI no
 CREATED = datetime(2024, 3, 1, tzinfo=UTC)
 VALID = datetime(2024, 3, 27, tzinfo=UTC)
 REF = datetime(2024, 3, 30, tzinfo=UTC)
+T1 = datetime(2024, 3, 28, tzinfo=UTC)
+T2 = datetime(2024, 4, 2, tzinfo=UTC)
+EXPIRED = datetime(2024, 4, 5, tzinfo=UTC)
 EMBEDDING = [0.1, 0.2, 0.3]
 
 
@@ -104,10 +107,23 @@ async def _save_bulk_tx(edge: EntityEdge, driver) -> None:
     await add_nodes_and_edges_bulk(driver, [], [], [], [edge], Mock())
 
 
+async def _save_ops_bulk_batch(edges: list[EntityEdge], driver) -> None:
+    await driver.entity_edge_ops.save_bulk(driver, edges)
+
+
+async def _save_bulk_tx_batch(edges: list[EntityEdge], driver) -> None:
+    await add_nodes_and_edges_bulk(driver, [], [], [], edges, Mock())
+
+
 SAVES = pytest.mark.parametrize(
     'save',
     [_save_ops_single, _save_ops_bulk, _save_bulk_tx],
     ids=['ops-save', 'ops-bulk', 'bulk-tx'],
+)
+BATCH_SAVES = pytest.mark.parametrize(
+    'save_batch',
+    [_save_ops_bulk_batch, _save_bulk_tx_batch],
+    ids=['ops-bulk', 'bulk-tx'],
 )
 
 
@@ -151,6 +167,31 @@ async def test_attribute_named_like_a_core_field_does_not_replace_it(driver, gro
     assert props['fact'] == 'The user was in Rome.'
     assert props['name'] == 'VISITED'
     assert props['colour'] == 'red'  # ordinary attributes are still written
+
+
+@pytest.mark.parametrize('later_invalid', [T2, None], ids=['later-end', 'no-end'])
+@pytest.mark.parametrize('order', ['expiring-first', 'other-first'])
+@BATCH_SAVES
+@pytest.mark.asyncio
+async def test_unreconciled_copies_in_one_batch_keep_the_earliest_expiry(
+    driver, group, save_batch, order, later_invalid
+) -> None:
+    # menhir#262: stored edge is live; one copy expires it (invalid_at T1), the other carries a
+    # later invalid_at (or none). The stored result must not depend on row order.
+    user, rome = await _nodes(driver, group)
+    live = _edge(user, rome)
+    await _save_ops_single(live, driver)
+    assert (await _stored(driver, live.uuid)).get('expired_at') is None
+
+    expiring = live.model_copy(update={'invalid_at': T1, 'expired_at': EXPIRED})
+    other = live.model_copy(update={'invalid_at': later_invalid, 'expired_at': None})
+    batch = [expiring, other] if order == 'expiring-first' else [other, expiring]
+
+    await save_batch(batch, driver)
+
+    props = await _stored(driver, live.uuid)
+    assert props['expired_at'] == EXPIRED
+    assert props['invalid_at'] == T1
 
 
 @pytest.mark.parametrize(

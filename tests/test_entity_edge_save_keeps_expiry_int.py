@@ -202,6 +202,26 @@ async def test_stored_expiry_without_an_end_takes_the_incoming_end(driver, group
     assert (props['expired_at'], props['invalid_at']) == (EXPIRED, OWN_END)
 
 
+@pytest.mark.parametrize('order', ['stale-first', 'expiring-first'])
+@pytest.mark.asyncio
+async def test_bulk_batch_with_copies_of_an_expired_edge_stays_expired(
+    driver, group, order
+) -> None:
+    # Graphiti reconciles copies before a bulk save; unreconciled copies in one batch still never
+    # make the stored expired edge live (the stored values are read before the batch writes).
+    user, rome = await _nodes(driver, group)
+    live = _edge(user, rome)
+    await _save_ops(_expired_copy(live), driver)
+    expiring = live.model_copy(update={'invalid_at': EARLIER_END, 'expired_at': LATER_EXPIRED})
+    batch = [live, expiring] if order == 'stale-first' else [expiring, live]
+
+    await driver.entity_edge_ops.save_bulk(driver, batch)
+
+    props = await _stored(driver, live.uuid)
+    assert props['expired_at'] == EXPIRED
+    assert props['invalid_at'] in (EARLIER_END, TRUNCATED)
+
+
 @STALE_SAVES
 @pytest.mark.asyncio
 async def test_live_save_waits_for_a_concurrent_expiry_and_keeps_it(driver, group, save) -> None:

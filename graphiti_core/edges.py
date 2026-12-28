@@ -121,6 +121,10 @@ class EntityEdge(Edge):
     # model_dump(); model_copy and deepcopy keep the mark.
     _loaded_uuid: str | None = PrivateAttr(default=None)
 
+    # In-memory only, never saved: set when this resolution recomputed or cleared the edge's
+    # attributes, so reconcile_edge_copies knows which copy's attributes are fresh.
+    _attributes_resolved: bool = PrivateAttr(default=False)
+
     @property
     def _loaded_from_store(self) -> bool:
         return self._loaded_uuid is not None and self._loaded_uuid == self.uuid
@@ -176,6 +180,65 @@ class NextEpisodeEdge(Edge):
 
 
 # Edge helpers
+def _earliest(values: list[datetime | None]) -> datetime | None:
+    """Return the earliest value, comparing in UTC; None when every value is None."""
+    earliest: datetime | None = None
+    earliest_utc: datetime | None = None
+    for value in values:
+        value_utc = ensure_utc(value)
+        if value_utc is not None and (earliest_utc is None or value_utc < earliest_utc):
+            earliest, earliest_utc = value, value_utc
+    return earliest
+
+
+def _copy_identity(edge: EntityEdge) -> tuple[str, str, str, str]:
+    return edge.group_id, edge.source_node_uuid, edge.target_node_uuid, edge.fact
+
+
+def reconcile_edge_copies(
+    resolved_edges: list[EntityEdge], invalidated_edges: list[EntityEdge]
+) -> None:
+    """Give every copy of the same stored edge one merged state, in place.
+
+    Mentions resolve in parallel, each against its own fetched copy of a stored edge, and the
+    save is a full replace per row, so the last copy saved would win. One copy can be expired
+    by a contradiction while another stays live. Every copy instead takes the earliest
+    ``expired_at``, the earliest ``invalid_at`` (resolution only ever moves it earlier, so two
+    copies that differ always differ by a truncation) and the union of ``episodes``, so any
+    supersession found by one mention survives in any save order. ``attributes`` come from the
+    last copy whose attributes resolution recomputed or cleared (list order); a copy that was
+    only returned by the exact-fact fast path or passed as an invalidation candidate is never
+    the source. When no copy was recomputed, attributes are left as they are.
+
+    Copies always agree on group, endpoints and fact. A uuid group that does not is not copies
+    of one edge; it is left untouched and logged.
+    """
+    copies: dict[str, list[EntityEdge]] = {}
+    for edge in (*resolved_edges, *invalidated_edges):
+        copies.setdefault(edge.uuid, []).append(edge)
+    for uuid, edges in copies.items():
+        if len(edges) < 2:
+            continue
+        if len({_copy_identity(edge) for edge in edges}) > 1:
+            logger.warning('Edges sharing uuid %s are not copies of one edge; not reconciled', uuid)
+            continue
+        expired_at = _earliest([edge.expired_at for edge in edges])
+        invalid_at = _earliest([edge.invalid_at for edge in edges])
+        episodes: list[str] = []
+        for edge in edges:
+            for episode_uuid in edge.episodes:
+                if episode_uuid not in episodes:
+                    episodes.append(episode_uuid)
+        recomputed = [edge for edge in edges if edge._attributes_resolved]
+        attributes = recomputed[-1].attributes if recomputed else None
+        for edge in edges:
+            edge.expired_at = expired_at
+            edge.invalid_at = invalid_at
+            edge.episodes = list(episodes)
+            if attributes is not None:
+                edge.attributes = dict(attributes)
+
+
 def entity_edge_attributes_without_endpoint_keys(edge: EntityEdge) -> dict[str, Any]:
     attributes = graph_safe_attribute_values(edge.attributes or {})
     return {key: value for key, value in attributes.items() if key not in ENTITY_EDGE_ENDPOINT_KEYS}

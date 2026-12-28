@@ -31,6 +31,7 @@ from graphiti_core.edges import (
     apply_saved_expiry,
     create_entity_edge_embeddings,
     entity_edge_save_row,
+    reconcile_edge_copies,
     report_deleted_edges_not_saved,
 )
 from graphiti_core.embedder import EmbedderClient
@@ -223,6 +224,10 @@ async def add_nodes_and_edges_bulk_tx(
     for episode in episodes:
         episode['source'] = str(episode['source'].value)
         episode.pop('labels', None)
+
+    # Copies of one stored edge in this batch must write the same row, whatever the row order.
+    # Idempotent, so a managed transaction that runs this function twice is safe.
+    reconcile_edge_copies(entity_edges, [])
 
     nodes = [await _entity_node_record(node, embedder) for node in entity_nodes]
     edges = [await _entity_edge_record(edge, embedder) for edge in entity_edges]

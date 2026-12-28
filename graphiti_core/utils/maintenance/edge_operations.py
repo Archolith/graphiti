@@ -18,7 +18,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from time import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
@@ -27,6 +27,7 @@ from graphiti_core.edges import (
     EntityEdge,
     EpisodicEdge,
     create_entity_edge_embeddings,
+    reconcile_edge_copies,
 )
 from graphiti_core.graphiti_types import (
     GraphitiClients,
@@ -204,7 +205,7 @@ async def extract_edges(
     latest_episode = max(episodes, key=lambda ep: ep.valid_at)
     context = {
         'episode_content': concatenate_episodes(episodes),
-        'nodes': [{'name': node.name, 'entity_types': node.labels} for node in nodes],
+        'nodes': [{'name': node.name, 'entity_types': sorted(node.labels)} for node in nodes],
         'previous_episodes': [
             {
                 'content': ep.content,
@@ -481,6 +482,8 @@ async def resolve_extracted_edges(
     invalidated_by: dict[str, list[str]] | None = None,
     trace: 'ResolutionTrace | None' = None,
     custom_extraction_instructions: str | None = None,
+    *,
+    preserved_attributes: frozenset[str] = frozenset(),
 ) -> tuple[list[EntityEdge], list[EntityEdge], list[EntityEdge]]:
     """Resolve extracted edges against existing graph context.
 
@@ -490,6 +493,10 @@ async def resolve_extracted_edges(
 
     When `invalidated_by` is given, it is filled with the uuid of every
     invalidated edge mapped to the uuids of the resolved edges that invalidated it.
+
+    ``preserved_attributes`` names caller-owned edge properties that keep their stored values
+    when a duplicate's attributes are recomputed (see :func:`_dedupe_extracted_edge`). Copies
+    of one stored edge are merged as the last step (:func:`reconcile_edge_copies`).
 
     When `trace` is given, it records the candidates that each extracted edge saw and
     one operation for each change that the resolution makes to a stored edge.
@@ -593,6 +600,14 @@ async def resolve_extracted_edges(
         f'Related edges: {[e.uuid for edges_lst in related_edges_lists for e in edges_lst]}'
     )
 
+    # A resolved-attributes mark must come from this resolution, not from an earlier one that
+    # handed back the same object.
+    for edge in extracted_edges:
+        edge._attributes_resolved = False
+    for candidates in (*related_edges_lists, *edge_invalidation_candidates):
+        for edge in candidates:
+            edge._attributes_resolved = False
+
     watched_edges: list[EntityEdge] = []
     if trace is not None:
         extracted_uuids = {edge.uuid for edge in extracted_edges}
@@ -618,6 +633,7 @@ async def resolve_extracted_edges(
                     episode,
                     extracted_edge_types,
                     clients=clients,
+                    **preserved_attributes_kwargs(preserved_attributes),
                 )
                 for extracted_edge, related_edges, existing_edges, extracted_edge_types in zip(
                     extracted_edges,
@@ -670,6 +686,10 @@ async def resolve_extracted_edges(
     if trace is not None:
         trace.collect_edge_operations(watched_edges)
 
+    # Copies of one stored edge take one merged state. Last, so the trace operations above keep
+    # their own merge rules and the saved rows agree whatever order they are written in.
+    reconcile_edge_copies(resolved_edges, invalidated_edges)
+
     return resolved_edges, invalidated_edges, new_edges
 
 
@@ -712,8 +732,12 @@ def _edge_types_for_endpoints(
     """Return the custom edge types whose signature matches the edge's endpoint labels."""
     source_node = uuid_entity_map.get(extracted_edge.source_node_uuid)
     target_node = uuid_entity_map.get(extracted_edge.target_node_uuid)
-    source_node_labels = source_node.labels + ['Entity'] if source_node is not None else ['Entity']
-    target_node_labels = target_node.labels + ['Entity'] if target_node is not None else ['Entity']
+    source_node_labels = (
+        sorted(source_node.labels) + ['Entity'] if source_node is not None else ['Entity']
+    )
+    target_node_labels = (
+        sorted(target_node.labels) + ['Entity'] if target_node is not None else ['Entity']
+    )
 
     matching_edge_types: dict[str, type[BaseModel]] = {}
     for source_label in source_node_labels:
@@ -884,6 +908,11 @@ async def _extract_edge_timestamps(
         logger.warning('Failed to extract timestamps for edge %s', edge.uuid, exc_info=True)
 
 
+def preserved_attributes_kwargs(preserved: frozenset[str]) -> dict[str, Any]:
+    """Return resolve kwargs for ``preserved``; empty when unset so the call matches upstream."""
+    return {'preserved_attributes': preserved} if preserved else {}
+
+
 async def resolve_extracted_edge(
     clients: GraphitiClients,
     extracted_edge: EntityEdge,
@@ -891,6 +920,8 @@ async def resolve_extracted_edge(
     existing_edges: list[EntityEdge],
     episode: EpisodicNode,
     edge_type_candidates: dict[str, type[BaseModel]] | None = None,
+    *,
+    preserved_attributes: frozenset[str] = frozenset(),
 ) -> tuple[EntityEdge, list[EntityEdge], list[EntityEdge]]:
     """Fully resolve one edge on its own: dedupe it, date it, then apply contradictions.
 
@@ -903,6 +934,7 @@ async def resolve_extracted_edge(
         episode,
         edge_type_candidates,
         clients=clients,
+        **preserved_attributes_kwargs(preserved_attributes),
     )
     if candidates is None:
         return resolved_edge, [], duplicate_edges
@@ -1070,6 +1102,7 @@ async def _dedupe_extracted_edge(
     edge_type_candidates: dict[str, type[BaseModel]] | None = None,
     *,
     clients: GraphitiClients,
+    preserved_attributes: frozenset[str] = frozenset(),
 ) -> tuple[EntityEdge, list[EntityEdge], list[EntityEdge] | None]:
     """Deduplicate an extracted edge and gather the edges it might contradict.
 
@@ -1093,6 +1126,12 @@ async def _dedupe_extracted_edge(
         Custom edge types permitted for the current source/target signature.
     clients : GraphitiClients
         The clients used for prompt generation and graph access.
+    preserved_attributes : frozenset[str]
+        Names of edge properties stored by the caller outside Graphiti. When the edge resolves
+        to a duplicate they keep their stored values across the attribute recompute or clear,
+        so the full-replace save does not drop them; only a schema field that the recompute
+        produced overrides one. A new (non-duplicate) edge is unaffected.
+
     Returns
     -------
     tuple[EntityEdge, list[EntityEdge], list[EntityEdge] | None]
@@ -1110,6 +1149,7 @@ async def _dedupe_extracted_edge(
         edge_model = edge_type_candidates.get(extracted_edge.name) if edge_type_candidates else None
         if edge_model is not None and len(edge_model.model_fields) != 0:
             await _extract_edge_attributes(extracted_edge, edge_model, episode, clients)
+            extracted_edge._attributes_resolved = True
 
         await _extract_edge_timestamps(extracted_edge, episode, clients=clients)
 
@@ -1135,6 +1175,16 @@ async def _dedupe_extracted_edge(
 
     invalidation_candidates: list[EntityEdge] = decision.contradicted
 
+    # Stored values of caller-owned keys on a duplicate; a new edge clears as upstream.
+    kept = (
+        {
+            key: value
+            for key, value in (resolved_edge.attributes or {}).items()
+            if key in preserved_attributes
+        }
+        if preserved_attributes and resolved_edge is not extracted_edge
+        else {}
+    )
     # Only extract structured attributes if the edge's relation_type matches an allowed custom type
     # AND the edge model exists for this node pair signature
     edge_model = edge_type_candidates.get(resolved_edge.name) if edge_type_candidates else None
@@ -1146,6 +1196,21 @@ async def _dedupe_extracted_edge(
         # caller omitted the map: add_triplet puts caller attributes on the
         # edge and never passes edge_type_candidates.
         resolved_edge.attributes = {}
+    if kept:
+        # Caller-owned properties survive the recompute/clear above and the full-replace save.
+        # Only a schema field the recompute produced beats the stored value: the attribute
+        # LLM may echo (or null) any existing key it was shown.
+        schema_fields = set(edge_model.model_fields) if edge_model is not None else set()
+        recomputed = resolved_edge.attributes
+        resolved_edge.attributes = {
+            **recomputed,
+            **{
+                key: value
+                for key, value in kept.items()
+                if key not in schema_fields or key not in recomputed
+            },
+        }
+    resolved_edge._attributes_resolved = True
 
     # Extract timestamps for new edges (duplicated edges retain their existing timestamps)
     if resolved_edge.uuid == extracted_edge.uuid:

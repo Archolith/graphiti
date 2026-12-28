@@ -23,6 +23,7 @@ from graphiti_core.driver.record_parsers import entity_edge_from_record
 from graphiti_core.edges import (
     EntityEdge,
     entity_edge_save_row,
+    reconcile_edge_copies,
     save_entity_edge,
     save_entity_edge_rows,
 )
@@ -52,6 +53,8 @@ class FalkorEntityEdgeOperations(EntityEdgeOperations):
         edges: list[EntityEdge],
         tx: Transaction | None = None,
     ) -> None:
+        # Copies of one stored edge in this batch write the same row; repeatable.
+        reconcile_edge_copies(edges, [])
         prepared = [entity_edge_save_row(edge) for edge in edges]
         run = tx.run if tx is not None else executor.execute_query
         await save_entity_edge_rows(run, edges, prepared, GraphProvider.FALKORDB)

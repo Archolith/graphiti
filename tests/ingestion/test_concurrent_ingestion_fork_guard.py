@@ -37,7 +37,11 @@ GROUP = 'fork_guard_group'
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 ROUTED = object()
 HOOKS = ('identity_gate_hook', 'candidate_filter_hook', 'node_pre_resolution_hook')
-_INSTANCE_HOOKS = {name: object() for name in HOOKS}
+# `preserved_edge_attributes` is an option, not a hook, and is refused by the same rule when
+# it names at least one property; an empty set means "not set".
+_INSTANCE_HOOKS = {name: object() for name in HOOKS} | {
+    'preserved_edge_attributes': frozenset({'x'})
+}
 
 
 def make_graphiti(config: ConcurrentIngestionConfig | None = None) -> Graphiti:
@@ -109,6 +113,18 @@ async def test_class_defaults_do_not_mask_an_instance_hook(hook):
 
     with pytest.raises(ValueError, match=refusal('add_episode with concurrent ingestion', hook)):
         await add_episode(graphiti)
+
+
+async def test_an_empty_preserved_edge_attributes_does_not_refuse():
+    # Empty means "not set", so the concurrent paths route as they do with no option.
+    graphiti = make_graphiti(ConcurrentIngestionConfig(window=4))
+    graphiti.preserved_edge_attributes = frozenset()
+
+    assert await add_episode(graphiti) is ROUTED
+    assert await graphiti.add_episode_bulk([], group_id=GROUP) is ROUTED
+
+    graphiti._concurrent_ingestor.add_episode.assert_awaited_once()
+    graphiti._concurrent_ingestor.add_episode_bulk.assert_awaited_once()
 
 
 async def test_no_hook_routes_to_the_concurrent_ingestor():

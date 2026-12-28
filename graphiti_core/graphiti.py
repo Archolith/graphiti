@@ -16,7 +16,7 @@ limitations under the License.
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from time import time
 from typing import TYPE_CHECKING, Any
@@ -33,6 +33,7 @@ from graphiti_core.driver.operations.episode_node_ops import (
     get_episodes_by_uuids,
 )
 from graphiti_core.edges import (
+    ENTITY_EDGE_RESERVED_KEYS,
     CommunityEdge,
     EntityEdge,
     EpisodicEdge,
@@ -107,6 +108,7 @@ from graphiti_core.utils.maintenance.edge_operations import (
     build_episodic_edges,
     extract_edges,
     gather_edge_candidates,
+    preserved_attributes_kwargs,
     resolve_extracted_edge,
     resolve_extracted_edges,
 )
@@ -146,19 +148,23 @@ logger = logging.getLogger(__name__)
 # The node-resolution hooks. They run only in the serial `add_episode`; every other entry
 # point refuses them (`Graphiti._reject_fork_hooks`). Later hooks join this one list.
 _FORK_HOOK_NAMES = ('identity_gate_hook', 'candidate_filter_hook', 'node_pre_resolution_hook')
+# Options that are not hooks but are held to the same rule: a set value (non-empty) is refused
+# by every entry point other than the serial `add_episode`; empty means "not set".
+_FORK_OPTION_NAMES = ('preserved_edge_attributes',)
 
 
 def reject_fork_hooks(graphiti: Any, operation: str) -> None:
-    """Raise `ValueError` naming `operation` and the hooks set on `graphiti`.
+    """Raise `ValueError` naming `operation` and the hooks or options set on `graphiti`.
 
     A free function so the scheduler can call it on any object; objects without the
-    attributes (test doubles) have no hooks set.
+    attributes (test doubles) have nothing set.
     """
-    set_hooks = [name for name in _FORK_HOOK_NAMES if getattr(graphiti, name, None) is not None]
-    if set_hooks:
+    set_names = [name for name in _FORK_HOOK_NAMES if getattr(graphiti, name, None) is not None]
+    set_names += [name for name in _FORK_OPTION_NAMES if getattr(graphiti, name, None)]
+    if set_names:
         raise ValueError(
-            f'{operation} does not support {", ".join(set_hooks)}; '
-            'the hooks run only in serial add_episode'
+            f'{operation} does not support {", ".join(set_names)}; '
+            'the hooks and options run only in serial add_episode'
         )
 
 
@@ -266,11 +272,50 @@ def _default_llm_runtime() -> LLMRuntime:
     return LLMRuntime(model=LLMTransport(client).model(client.model or DEFAULT_MODEL))
 
 
+# Every field the edge row writes from the edge itself, so naming one preserves nothing.
+_CORE_EDGE_FIELDS = frozenset(EntityEdge.model_fields) | ENTITY_EDGE_RESERVED_KEYS
+
+
+def _preserved_edge_attribute_names(value: Iterable[str] | None) -> frozenset[str]:
+    """Validate ``Graphiti(preserved_edge_attributes=...)`` and return it as a frozenset."""
+    if value is None:
+        return frozenset()
+    if isinstance(value, (str, bytes, bytearray)):
+        raise TypeError(
+            'preserved_edge_attributes must be an iterable of property names, not a string'
+        )
+    # A mapping would silently mean its keys.
+    if isinstance(value, Mapping):
+        raise TypeError('preserved_edge_attributes must be an iterable of names, not a mapping')
+    names = list(value)
+    for name in names:
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            raise TypeError(
+                'preserved_edge_attributes entries must be non-blank str without '
+                'surrounding whitespace, '
+                f'got {type(name).__name__} {name!r}'
+            )
+    core = sorted(set(names) & _CORE_EDGE_FIELDS)
+    if core:
+        raise ValueError(f'preserved_edge_attributes cannot name core edge fields: {core}')
+    return frozenset(names)
+
+
 class Graphiti:
     # Class defaults, so an object made by `Graphiti.__new__` has no hooks.
     identity_gate_hook: 'IdentityGateHook | None' = None
     candidate_filter_hook: 'CandidateFilterHook | None' = None
     node_pre_resolution_hook: 'NodePreResolutionHook | None' = None
+
+    # A property, so a later assignment is validated like the constructor argument; an object
+    # that bypasses __init__ reads an empty set.
+    @property
+    def preserved_edge_attributes(self) -> frozenset[str]:
+        return self.__dict__.get('_preserved_edge_attributes', frozenset())
+
+    @preserved_edge_attributes.setter
+    def preserved_edge_attributes(self, value: Iterable[str] | None) -> None:
+        self.__dict__['_preserved_edge_attributes'] = _preserved_edge_attribute_names(value)
 
     def __init__(
         self,
@@ -287,6 +332,7 @@ class Graphiti:
         identity_gate_hook: 'IdentityGateHook | None' = None,
         candidate_filter_hook: 'CandidateFilterHook | None' = None,
         node_pre_resolution_hook: 'NodePreResolutionHook | None' = None,
+        preserved_edge_attributes: Iterable[str] | None = None,
     ):
         """
         Initialize a Graphiti instance.
@@ -360,6 +406,14 @@ class Graphiti:
 
             The three hooks run only in serial ``add_episode``. ``add_episode_bulk``,
             ``add_triplet`` and concurrent ingestion raise ``ValueError`` when one is set.
+        preserved_edge_attributes : Iterable[str] | None, optional
+            Names of edge properties a caller stores outside Graphiti. When serial
+            ``add_episode`` resolves an edge to a stored duplicate, these keep their stored
+            values while resolution recomputes or clears attributes, so the full-replace
+            edge save does not drop them. Not a hook, but held to the same rule: a non-empty
+            set makes ``add_episode_bulk``, ``add_triplet`` and concurrent ingestion raise
+            ``ValueError``. Core edge fields are rejected. Validated here, before any client
+            is created.
 
         Returns
         -------
@@ -371,6 +425,9 @@ class Graphiti:
         ``llm_runtime``, ``embedder``, and ``cross_encoder`` when you do not provide
         them. The constructor does not open a database connection.
         """
+
+        # Validate first: a bad option must fail before any client or namespace is created.
+        preserved_names = _preserved_edge_attribute_names(preserved_edge_attributes)
 
         self.driver = graph_driver
 
@@ -410,6 +467,7 @@ class Graphiti:
         self.identity_gate_hook = identity_gate_hook
         self.candidate_filter_hook = candidate_filter_hook
         self.node_pre_resolution_hook = node_pre_resolution_hook
+        self.preserved_edge_attributes = preserved_names
 
         # Initialize namespace API (graphiti.nodes.entity.save(), etc.)
         self.nodes = NodeNamespace(self.driver, self.embedder)
@@ -979,6 +1037,7 @@ class Graphiti:
             edge_types or {},
             edge_type_map,
             custom_extraction_instructions=custom_extraction_instructions,
+            **preserved_attributes_kwargs(self.preserved_edge_attributes),
             **trace_kwargs,
         )
 
