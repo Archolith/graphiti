@@ -17,25 +17,39 @@ limitations under the License.
 import json
 import logging
 import re
+import time
 import typing
+from dataclasses import replace
 from typing import Any, Literal
 
 import openai
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletionMessageParam
 from pydantic import BaseModel
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_random_exponential
 
+from ..errors import GraphitiRequestTooLargeError
 from ..prompts.models import Message
-from .client import LLMClient, get_extraction_language_instruction
+from .client import LLMClient, get_extraction_language_instruction, is_server_or_retry_error
 from .config import DEFAULT_MAX_TOKENS, LLMConfig, ModelSize
-from .errors import EmptyResponseError, RateLimitError
+from .errors import EmptyResponseError, OutputTruncatedError, RateLimitError
 from .openai_base_client import BaseOpenAIClient
+from .request_guard import (
+    RequestGuard,
+    build_request_context,
+    build_response_metadata,
+    enforce_request_ceiling,
+    is_context_length_error,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = 'gpt-6-luna'
 
 StructuredOutputMode = Literal['json_schema', 'json_object']
+
+# Group 1 ends just before the document. Prose such as "{broken" or "[Note]" doesn't match.
+_JSON_DOCUMENT_START = re.compile(r'(\s*)(?:\{\s*"|\[\s*[\{\["])')
 
 
 class OpenAIGenericClient(LLMClient):
@@ -60,6 +74,7 @@ class OpenAIGenericClient(LLMClient):
         client: typing.Any = None,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         structured_output_mode: StructuredOutputMode = 'json_schema',
+        request_guard: RequestGuard | None = None,
     ):
         """Initialize the client with its configuration and API client.
 
@@ -71,11 +86,16 @@ class OpenAIGenericClient(LLMClient):
                 (``DEFAULT_MAX_TOKENS``).
             structured_output_mode: Use ``json_schema`` by default. Use ``json_object``
                 when the endpoint does not support ``json_schema``.
+            request_guard: Optional typed bundle of request-scoped hooks (ceiling
+                resolver, lifecycle hook, failure listener, correlation provider). See
+                :mod:`graphiti_core.llm_client.request_guard`. With no guard the client
+                behaves as upstream.
         """
         super().__init__(config)
 
         self.max_tokens = max_tokens
         self.structured_output_mode: StructuredOutputMode = structured_output_mode
+        self.request_guard: RequestGuard | None = request_guard
 
         if client is None:
             self.client = AsyncOpenAI(api_key=self.config.api_key, base_url=self.config.base_url)
@@ -120,6 +140,51 @@ class OpenAIGenericClient(LLMClient):
             stripped = re.sub(r'\r?\n?```[ \t]*$', '', stripped)
         return stripped.strip()
 
+    @staticmethod
+    def _extract_json_payload(text: str) -> str:
+        """Normalize a model response to a JSON payload string.
+
+        Tries a direct parse first. On failure, scans left-to-right and returns the
+        FIRST decodable JSON object/array found (via ``json.JSONDecoder.raw_decode``),
+        so prose-wrapped payloads survive even when the prose contains later brace
+        fragments or trailing malformed spans. When nothing decodes, the original
+        text is returned so the caller's ``json.loads`` raises the original
+        ``JSONDecodeError`` — preserving the existing retry semantics for genuinely
+        retryable parse failures.
+
+        A reply that opens as a JSON document is decoded only from its start. Scanning
+        inside it would return a nested fragment of a broken or cut-off document as if it
+        were the whole payload.
+        """
+        try:
+            json.loads(text)
+            return text
+        except json.JSONDecodeError:
+            pass
+        decoder = json.JSONDecoder()
+        document_start = _JSON_DOCUMENT_START.match(text)
+        if document_start is not None:
+            start = document_start.end(1)
+            try:
+                _, end = decoder.raw_decode(text, start)
+            except json.JSONDecodeError:
+                return text
+            return text[start:end]
+        for index, char in enumerate(text):
+            if char not in '{[':
+                continue
+            try:
+                _, end = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                continue
+            return text[index:end]
+        return text
+
+    def _resolve_endpoint(self) -> str | None:
+        """Return the provider endpoint of the underlying client, when discoverable."""
+        base_url = getattr(self.client, 'base_url', None)
+        return str(base_url) if base_url else None
+
     async def _generate_response(
         self,
         messages: list[Message],
@@ -128,6 +193,7 @@ class OpenAIGenericClient(LLMClient):
         model_size: ModelSize = ModelSize.medium,
         *,
         model: str | None,
+        prompt_name: str | None = None,
     ) -> dict[str, typing.Any]:
         openai_messages: list[ChatCompletionMessageParam] = []
         for m in messages:
@@ -136,15 +202,55 @@ class OpenAIGenericClient(LLMClient):
                 openai_messages.append({'role': 'user', 'content': m.content})
             elif m.role == 'system':
                 openai_messages.append({'role': 'system', 'content': m.content})
+        # A per-call model override (LLMRuntime routing) wins over the client model; the
+        # request guard sizes and reports the model actually sent.
         model_name = model or self.model or DEFAULT_MODEL
+
+        guard = self.request_guard
+        context = None
+        if guard is not None:
+            # Request-scoped facts are built fresh per call: no shared mutable state.
+            context = build_request_context(
+                model=model_name,
+                endpoint=self._resolve_endpoint(),
+                messages=openai_messages,
+                prompt_name=prompt_name,
+            )
+            if guard.correlation_provider is not None:
+                correlation = guard.correlation_provider.resolve_correlation(context)
+                # Only the opaque correlation id is consumer-suppliable, never the
+                # measured structural facts.
+                if isinstance(correlation, str):
+                    context = replace(context, correlation_id=correlation)
+            if guard.ceiling_resolver is not None:
+                ceiling = await guard.ceiling_resolver.resolve_request_ceiling(context)
+                try:
+                    enforce_request_ceiling(context, ceiling)
+                except GraphitiRequestTooLargeError as exc:
+                    if guard.failure_listener is not None:
+                        # Pre-send rejection: no response metadata exists yet.
+                        guard.failure_listener.on_request_failed(
+                            context, exc, 'ceiling_rejected', None
+                        )
+                    raise
+
+        response_metadata = None
         try:
+            request_started: float | None = None
+            if guard is not None and context is not None:
+                if guard.lifecycle_hook is not None:
+                    guard.lifecycle_hook.on_request_started(context)
+                request_started = time.perf_counter()
             request_kwargs: dict[str, Any] = {
                 'model': model_name,
                 'messages': openai_messages,
                 'max_tokens': max_tokens,
                 'response_format': self._build_response_format(response_model),  # type: ignore[arg-type]
             }
-            if BaseOpenAIClient._is_reasoning_model(model_name):
+            # The o1 and o4 families also reject max_tokens; the base check only knows o3 and GPT.
+            if BaseOpenAIClient._is_reasoning_model(model_name) or model_name.lower().startswith(
+                ('gpt-5', 'o1', 'o3', 'o4')
+            ):
                 request_kwargs['max_completion_tokens'] = request_kwargs.pop('max_tokens')
             if not BaseOpenAIClient._is_reasoning_model(model_name):
                 request_kwargs['temperature'] = self.temperature
@@ -153,19 +259,91 @@ class OpenAIGenericClient(LLMClient):
                 request_kwargs['extra_body'] = {'prompt_cache_options': cache_options}
 
             response = await self.client.chat.completions.create(**request_kwargs)
-            result = response.choices[0].message.content or ''
-            # An empty body (refusal, length finish_reason, or a flaky endpoint) would make
-            # json.loads raise a cryptic JSONDecodeError; surface a clear error instead.
+            choices = list(getattr(response, 'choices', None) or [])
+            result = (choices[0].message.content or '') if choices else ''
+            if guard is not None and context is not None:
+                duration_ms = (
+                    int((time.perf_counter() - request_started) * 1000)
+                    if request_started is not None
+                    else None
+                )
+                response_metadata = build_response_metadata(
+                    response, raw=result, duration_ms=duration_ms
+                )
+                if guard.lifecycle_hook is not None:
+                    guard.lifecycle_hook.on_request_completed(context, response_metadata)
+            if not choices:
+                raise EmptyResponseError('LLM returned a response with no choices')
+            # Checked before parsing: the visible text may be empty when reasoning used the
+            # whole budget, and a cut-off payload must never be parsed or returned, even
+            # when the cut-off text happens to be valid JSON.
+            if getattr(choices[0], 'finish_reason', None) == 'length':
+                raise OutputTruncatedError(
+                    f'LLM output reached the output token limit (max_tokens={max_tokens})'
+                )
+            # An empty body (refusal or a flaky endpoint) would make json.loads raise a
+            # cryptic JSONDecodeError; surface a clear error instead.
             if not result:
                 raise EmptyResponseError('LLM returned an empty response')
             # Many OpenAI-compatible/local models wrap JSON in a ```json fence even under a
-            # structured response_format; strip it before parsing.
-            return json.loads(self._strip_code_fences(result))
+            # structured response_format; strip it before parsing. JSON wrapped in prose is
+            # cut down to its payload; anything else raises the original JSONDecodeError.
+            return json.loads(self._extract_json_payload(self._strip_code_fences(result)))
         except openai.RateLimitError as e:
+            if guard is not None and context is not None and guard.failure_listener is not None:
+                guard.failure_listener.on_request_failed(context, e, 'provider_error', None)
             raise RateLimitError from e
         except Exception as e:
+            if guard is not None and context is not None and guard.failure_listener is not None:
+                guard.failure_listener.on_request_failed(
+                    context, e, 'provider_error', response_metadata
+                )
+            if is_context_length_error(e):
+                # The payload is deterministic; the provider rejected it for context size.
+                # Retrying unchanged only burns provider calls, and callers can catch
+                # GraphitiRequestTooLargeError to split the request instead.
+                raise GraphitiRequestTooLargeError(
+                    'Provider rejected the assembled LLM request because it exceeds the '
+                    'model context window.'
+                ) from e
             logger.error(f'Error in generating LLM response: {e}')
             raise
+
+    @retry(
+        stop=stop_after_attempt(4),
+        wait=wait_random_exponential(multiplier=10, min=5, max=120),
+        retry=retry_if_exception(is_server_or_retry_error),
+        after=lambda retry_state: (
+            logger.warning(
+                f'Retrying {retry_state.fn.__name__ if retry_state.fn else "function"} '
+                f'after {retry_state.attempt_number} attempts...'
+            )
+            if retry_state.attempt_number > 1
+            else None
+        ),
+        reraise=True,
+    )
+    async def _generate_response_with_retry(
+        self,
+        messages: list[Message],
+        response_model: type[BaseModel] | None = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        model_size: ModelSize = ModelSize.medium,
+        *,
+        model: str | None,
+        prompt_name: str | None = None,
+    ) -> dict[str, typing.Any]:
+        # Overrides the base wrapper only to carry prompt_name to the request guard; the
+        # retry policy is the base one (is_server_or_retry_error), which does not retry
+        # OutputTruncatedError or GraphitiRequestTooLargeError.
+        return await self._generate_response(
+            messages,
+            response_model,
+            max_tokens,
+            model_size,
+            model=model,
+            prompt_name=prompt_name,
+        )
 
     async def generate_response(
         self,
@@ -219,6 +397,7 @@ class OpenAIGenericClient(LLMClient):
                     max_tokens=max_tokens,
                     model_size=model_size,
                     model=model,
+                    prompt_name=prompt_name,
                 )
             except Exception as e:
                 span.set_status('error', str(e))

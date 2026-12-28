@@ -35,6 +35,16 @@ class NodeNotFoundError(GraphitiError):
         super().__init__(self.message)
 
 
+class GraphitiRequestTooLargeError(GraphitiError):
+    """Raised when a single Graphiti LLM request exceeds the provider's size limits.
+
+    Raise it from LLM clients when the provider rejects a request for being too
+    large (token or payload limits), or when a configured pre-send ceiling is
+    exceeded; not for other failures such as rate limiting or transport errors.
+    The client's retry loop does not retry it: the payload is deterministic.
+    """
+
+
 class SearchRerankerError(GraphitiError):
     """Raised when distance reranking has no center node."""
 
