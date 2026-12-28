@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 import graphiti_core.utils.maintenance.edge_operations as edge_ops
+from graphiti_core.edge_expiry import EdgeExpiryContext, EdgeExpiryDecision, EdgeExpiryHook
 from graphiti_core.edges import EntityEdge, reconcile_edge_copies
 from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
@@ -203,6 +204,17 @@ def test_a_uuid_shared_by_different_edges_is_not_reconciled(caplog):
 # --- through the real batch resolver --------------------------------------------------------
 
 
+class _WorldEndHook:
+    """Answers WORLD_END for every edge with its own ``invalid_at``."""
+
+    def __init__(self):
+        self.contexts: list[EdgeExpiryContext] = []
+
+    async def decide_edge_expiry(self, context: EdgeExpiryContext) -> EdgeExpiryDecision:
+        self.contexts.append(context)
+        return EdgeExpiryDecision.WORLD_END
+
+
 def _clients(llm) -> GraphitiClients:
     return make_clients_for(
         llm,
@@ -219,6 +231,7 @@ async def _resolve_mentions(
     mentions,
     responses,
     *,
+    hook: EdgeExpiryHook | None = None,
     stored_invalid_at: datetime | None = TRIP_END,
     milan_related: bool = False,
 ):
@@ -264,13 +277,16 @@ async def _resolve_mentions(
         content='Episode content',
         valid_at=FIXED_NOW,
     )
-    return await resolve_extracted_edges(_clients(llm), mentions, episode, nodes, {}, {})
+    return await resolve_extracted_edges(
+        _clients(llm), mentions, episode, nodes, {}, {}, edge_expiry_hook=hook
+    )
 
 
 async def _resolve_two_mentions(
     monkeypatch,
     *,
     contradicting_first: bool,
+    hook: EdgeExpiryHook | None = None,
     stored_invalid_at: datetime | None = TRIP_END,
     milan_related: bool = False,
 ):
@@ -300,6 +316,7 @@ async def _resolve_two_mentions(
         monkeypatch,
         mentions,
         responses,
+        hook=hook,
         stored_invalid_at=stored_invalid_at,
         milan_related=milan_related,
     )
@@ -321,6 +338,20 @@ async def test_live_restatement_never_overwrites_a_supersession(monkeypatch, con
     for edge in copies:
         assert _state(edge) == (FIXED_NOW, MILAN_START, ('episode_0', 'episode_1'))
     assert new_edges == []
+
+
+@pytest.mark.parametrize('contradicting_first', [True, False])
+async def test_control_without_reconcile_copies_disagree(monkeypatch, contradicting_first):
+    """The counterexample is real: without reconciliation one copy is live, one expired."""
+    monkeypatch.setattr(edge_ops, 'reconcile_edge_copies', lambda resolved, invalidated: None)
+    resolved, invalidated, _ = await _resolve_two_mentions(
+        monkeypatch, contradicting_first=contradicting_first, hook=_WorldEndHook()
+    )
+
+    states = sorted(
+        (edge.expired_at is None, edge.invalid_at) for edge in _copies(resolved, invalidated)
+    )
+    assert states == [(False, MILAN_START), (True, TRIP_END)]
 
 
 @pytest.mark.parametrize('contradicting_first', [True, False])

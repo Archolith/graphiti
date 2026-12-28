@@ -20,6 +20,7 @@ import graphiti_core.graphiti as graphiti_module
 import graphiti_core.utils.maintenance.edge_operations as edge_ops
 from graphiti_core.cross_encoder import CrossEncoderClient
 from graphiti_core.driver.driver import GraphDriver
+from graphiti_core.edge_expiry import EdgeExpiryContext, EdgeExpiryDecision
 from graphiti_core.edges import EntityEdge
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.graphiti import Graphiti
@@ -49,6 +50,19 @@ class Rating(BaseModel):
     rating: int
 
 
+class _SpyHook:
+    """Records a snapshot of the resolved edge's attributes at decision time."""
+
+    def __init__(self):
+        self.contexts: list[EdgeExpiryContext] = []
+        self.seen_attributes: list[dict] = []
+
+    async def decide_edge_expiry(self, context: EdgeExpiryContext) -> EdgeExpiryDecision:
+        self.contexts.append(context)
+        self.seen_attributes.append(dict(context.resolved_edge.attributes))
+        return EdgeExpiryDecision.WORLD_END
+
+
 def _edge(fact: str, *, uuid: str | None = None, attributes: dict | None = None) -> EntityEdge:
     return EntityEdge(
         uuid=uuid if uuid is not None else str(uuid4()),
@@ -63,11 +77,13 @@ def _edge(fact: str, *, uuid: str | None = None, attributes: dict | None = None)
     )
 
 
-def _stored(*, attributes: dict | None = None) -> EntityEdge:
+def _stored(*, attributes: dict | None = None, ended: bool = False) -> EntityEdge:
     if attributes is None:
         attributes = {**KEPT, 'scratch': 1}
     edge = _edge(STORED_FACT, uuid=STORED_UUID, attributes=attributes)
     edge.valid_at = FIXED_NOW - timedelta(days=30)
+    if ended:
+        edge.invalid_at = FIXED_NOW - timedelta(days=10)
     return edge
 
 
@@ -178,9 +194,22 @@ async def test_a_preserved_key_absent_from_the_stored_edge_is_not_invented():
     assert resolved.attributes == {'time_expiry': 'world_end'}
 
 
-@pytest.mark.skip(reason='for F9: test_the_expiry_hook_sees_the_preserved_keys')
 async def test_the_expiry_hook_sees_the_preserved_keys():
-    """The expiry hook has to see the restored keys when it decides (ported with F9)."""
+    hook = _SpyHook()
+    stored = _stored(ended=True)
+
+    resolved, _, _ = await _resolve(
+        _llm(),
+        _edge(PARAPHRASE),
+        stored,
+        preserved_attributes=PRESERVED,
+        edge_expiry_hook=hook,
+    )
+
+    assert len(hook.contexts) == 1
+    assert hook.contexts[0].resolved_edge is stored
+    assert hook.seen_attributes == [KEPT]
+    assert resolved.expired_at is None  # WORLD_END decision kept it unexpired
 
 
 # --- unchanged paths ------------------------------------------------------------------------

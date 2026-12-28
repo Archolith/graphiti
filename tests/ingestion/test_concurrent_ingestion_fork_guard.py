@@ -41,6 +41,8 @@ HOOKS = (
     'candidate_filter_hook',
     'node_pre_resolution_hook',
     'single_episode_extraction_hook',
+    'edge_expiry_hook',
+    'edge_invalidation_hook',
 )
 # `preserved_edge_attributes` is an option, not a hook, and is refused by the same rule when
 # it names at least one property; an empty set means "not set".

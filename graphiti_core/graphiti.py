@@ -32,6 +32,8 @@ from graphiti_core.driver.operations.episode_node_ops import (
     get_episode_by_uuid,
     get_episodes_by_uuids,
 )
+from graphiti_core.edge_expiry import edge_expiry_kwargs
+from graphiti_core.edge_invalidation import edge_invalidation_kwargs
 from graphiti_core.edges import (
     ENTITY_EDGE_RESERVED_KEYS,
     CommunityEdge,
@@ -144,6 +146,8 @@ from graphiti_core.utils.text_utils import (
 
 if TYPE_CHECKING:
     from graphiti_core.candidate_filter import CandidateFilterHook
+    from graphiti_core.edge_expiry import EdgeExpiryHook
+    from graphiti_core.edge_invalidation import EdgeInvalidationHook
     from graphiti_core.extraction_routing import SingleEpisodeExtractionHook
     from graphiti_core.identity_gate import IdentityGateHook
     from graphiti_core.ingestion.change_set import ResolutionTrace
@@ -160,6 +164,8 @@ _FORK_HOOK_NAMES = (
     'candidate_filter_hook',
     'node_pre_resolution_hook',
     'single_episode_extraction_hook',
+    'edge_expiry_hook',
+    'edge_invalidation_hook',
 )
 # Options that are not hooks but are held to the same rule: a set value (non-empty) is refused
 # by every entry point other than the serial `add_episode`; empty means "not set".
@@ -320,6 +326,8 @@ class Graphiti:
     candidate_filter_hook: 'CandidateFilterHook | None' = None
     node_pre_resolution_hook: 'NodePreResolutionHook | None' = None
     single_episode_extraction_hook: 'SingleEpisodeExtractionHook | None' = None
+    edge_expiry_hook: 'EdgeExpiryHook | None' = None
+    edge_invalidation_hook: 'EdgeInvalidationHook | None' = None
 
     # A property, so a later assignment is validated like the constructor argument; an object
     # that bypasses __init__ reads an empty set.
@@ -347,6 +355,8 @@ class Graphiti:
         candidate_filter_hook: 'CandidateFilterHook | None' = None,
         node_pre_resolution_hook: 'NodePreResolutionHook | None' = None,
         single_episode_extraction_hook: 'SingleEpisodeExtractionHook | None' = None,
+        edge_expiry_hook: 'EdgeExpiryHook | None' = None,
+        edge_invalidation_hook: 'EdgeInvalidationHook | None' = None,
         preserved_edge_attributes: Iterable[str] | None = None,
     ):
         """
@@ -422,7 +432,14 @@ class Graphiti:
             Picks the extraction route of a serial ``add_episode`` or supplies the extraction
             (see ``graphiti_core.extraction_routing``). Unset: two calls, as upstream.
 
-            The four hooks run only in serial ``add_episode``. ``add_episode_bulk``,
+        edge_expiry_hook : EdgeExpiryHook | None, optional
+            Decides whether a resolved edge's own ``invalid_at`` expires it or is a world-time
+            end (see ``graphiti_core.edge_expiry``). Unset: upstream, the edge expires.
+        edge_invalidation_hook : EdgeInvalidationHook | None, optional
+            May veto each expiry or invalidation of an edge with ``KEEP``
+            (see ``graphiti_core.edge_invalidation``). Unset: upstream.
+
+            The six hooks run only in serial ``add_episode``. ``add_episode_bulk``,
             ``add_triplet`` and concurrent ingestion raise ``ValueError`` when one is set.
         preserved_edge_attributes : Iterable[str] | None, optional
             Names of edge properties a caller stores outside Graphiti. When serial
@@ -486,6 +503,8 @@ class Graphiti:
         self.candidate_filter_hook = candidate_filter_hook
         self.node_pre_resolution_hook = node_pre_resolution_hook
         self.single_episode_extraction_hook = single_episode_extraction_hook
+        self.edge_expiry_hook = edge_expiry_hook
+        self.edge_invalidation_hook = edge_invalidation_hook
         self.preserved_edge_attributes = preserved_names
 
         # Initialize namespace API (graphiti.nodes.entity.save(), etc.)
@@ -1163,6 +1182,8 @@ class Graphiti:
             edge_type_map,
             custom_extraction_instructions=custom_extraction_instructions,
             **preserved_attributes_kwargs(self.preserved_edge_attributes),
+            **edge_expiry_kwargs(self.edge_expiry_hook),
+            **edge_invalidation_kwargs(self.edge_invalidation_hook),
             **trace_kwargs,
         )
 

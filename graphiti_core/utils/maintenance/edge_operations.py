@@ -22,6 +22,21 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
+from graphiti_core.edge_expiry import (
+    EdgeExpiryContext,
+    EdgeExpiryDecision,
+    EdgeExpiryHook,
+    edge_expiry_kwargs,
+    evaluate_edge_expiry_decision,
+)
+from graphiti_core.edge_invalidation import (
+    EdgeInvalidationContext,
+    EdgeInvalidationDecision,
+    EdgeInvalidationHook,
+    EdgeInvalidationReason,
+    edge_invalidation_kwargs,
+    evaluate_edge_invalidation_decision,
+)
 from graphiti_core.edges import (
     CommunityEdge,
     EntityEdge,
@@ -484,6 +499,8 @@ async def resolve_extracted_edges(
     custom_extraction_instructions: str | None = None,
     *,
     preserved_attributes: frozenset[str] = frozenset(),
+    edge_expiry_hook: EdgeExpiryHook | None = None,
+    edge_invalidation_hook: EdgeInvalidationHook | None = None,
 ) -> tuple[list[EntityEdge], list[EntityEdge], list[EntityEdge]]:
     """Resolve extracted edges against existing graph context.
 
@@ -497,6 +514,10 @@ async def resolve_extracted_edges(
     ``preserved_attributes`` names caller-owned edge properties that keep their stored values
     when a duplicate's attributes are recomputed (see :func:`_dedupe_extracted_edge`). Copies
     of one stored edge are merged as the last step (:func:`reconcile_edge_copies`).
+
+    ``edge_expiry_hook`` and ``edge_invalidation_hook`` (see :mod:`graphiti_core.edge_expiry`
+    and :mod:`graphiti_core.edge_invalidation`) are consulted by
+    :func:`apply_temporal_invalidation_with_hooks`; with neither set the call is upstream.
 
     When `trace` is given, it records the candidates that each extracted edge saw and
     one operation for each change that the resolution makes to a stored edge.
@@ -663,11 +684,21 @@ async def resolve_extracted_edges(
     logger.debug(f'Resolved edges: {[e.uuid for e in resolved_edges]}')
     logger.debug(f'New edges (non-duplicates): {[e.uuid for e in new_edges]}')
 
-    for resolved_edge, _duplicates, candidates in dedupe_results:
+    # Sequential: a hook may await, and the edges are shared objects.
+    for extracted_edge, (resolved_edge, _duplicates, candidates) in zip(
+        extracted_edges, dedupe_results, strict=True
+    ):
         if candidates is None:
             continue
         had_end_date = resolved_edge.invalid_at is not None
-        invalidated = apply_temporal_invalidation(resolved_edge, candidates)
+        invalidated = await apply_temporal_invalidation_with_hooks(
+            resolved_edge,
+            candidates,
+            extracted_edge,
+            episode,
+            **edge_expiry_kwargs(edge_expiry_hook),
+            **edge_invalidation_kwargs(edge_invalidation_hook),
+        )
         invalidated_edges.extend(invalidated)
         if trace is not None:
             trace.mark_ended_as_candidate(invalidated)
@@ -826,6 +857,173 @@ def apply_temporal_invalidation(
     return resolve_edge_contradictions(resolved_edge, invalidation_candidates)
 
 
+async def apply_temporal_invalidation_with_hooks(
+    resolved_edge: EntityEdge,
+    invalidation_candidates: list[EntityEdge],
+    extracted_edge: EntityEdge,
+    episode: EpisodicNode | None,
+    *,
+    edge_expiry_hook: EdgeExpiryHook | None = None,
+    edge_invalidation_hook: EdgeInvalidationHook | None = None,
+) -> list[EntityEdge]:
+    """Like :func:`apply_temporal_invalidation`, with the two hooks consulted.
+
+    ``extracted_edge`` is the mention ``resolved_edge`` was resolved from (the same object
+    when the edge is new). ``edge_expiry_hook`` may declare the edge's own ``invalid_at`` a
+    world-time end (:mod:`graphiti_core.edge_expiry`); ``edge_invalidation_hook`` may veto
+    each expiry or invalidation (:mod:`graphiti_core.edge_invalidation`). With neither hook
+    the synchronous function runs, so it alone owns the upstream rules.
+
+    A hook may run arbitrary code and the edges are shared objects, so each write after an
+    await re-checks the edge and keeps an existing expiry and the earlier ``invalid_at``.
+    """
+    if edge_expiry_hook is None and edge_invalidation_hook is None:
+        return apply_temporal_invalidation(resolved_edge, invalidation_candidates)
+
+    now = utc_now()
+
+    # One answer per (reason, target, cause) pair in this call; the LLM may repeat an index.
+    invalidation_answers: dict[tuple[EdgeInvalidationReason, int, int], bool] = {}
+
+    async def invalidation_allowed(
+        target: EntityEdge, cause: EntityEdge, reason: EdgeInvalidationReason
+    ) -> bool:
+        if edge_invalidation_hook is None:
+            return True
+        key = (reason, id(target), id(cause))
+        if key not in invalidation_answers:
+            decision = evaluate_edge_invalidation_decision(
+                await edge_invalidation_hook.decide_edge_invalidation(
+                    EdgeInvalidationContext(
+                        target_edge=target,
+                        cause_edge=cause,
+                        reason=reason,
+                        target_is_new=target is extracted_edge,
+                        episode=episode,
+                    )
+                )
+            )
+            invalidation_answers[key] = decision is EdgeInvalidationDecision.INVALIDATE
+        return invalidation_answers[key]
+
+    # The edge's own end: upstream expires it; a hook may say it is a world-time end.
+    world_end_utc: datetime | None = None
+    if resolved_edge.invalid_at and not resolved_edge.expired_at:
+        expiry_decision = EdgeExpiryDecision.EXPIRE
+        if edge_expiry_hook is not None:
+            expiry_decision = evaluate_edge_expiry_decision(
+                await edge_expiry_hook.decide_edge_expiry(
+                    EdgeExpiryContext(
+                        extracted_edge=extracted_edge,
+                        resolved_edge=resolved_edge,
+                        is_duplicate=resolved_edge is not extracted_edge,
+                        episode=episode,
+                    )
+                )
+            )
+        own_end_utc = ensure_utc(resolved_edge.invalid_at)
+        own_start_utc = ensure_utc(resolved_edge.valid_at)
+        # An inverted window (end <= start) is malformed; expire it as upstream does.
+        has_window = own_start_utc is None or (
+            own_end_utc is not None and own_end_utc > own_start_utc
+        )
+        if expiry_decision is EdgeExpiryDecision.WORLD_END and has_window:
+            world_end_utc = own_end_utc
+        elif (
+            has_window
+            and resolved_edge is not extracted_edge
+            and resolved_edge.expired_at is None
+            and not await invalidation_allowed(
+                resolved_edge, extracted_edge, EdgeInvalidationReason.OWN_END
+            )
+        ):
+            # Vetoed: the stored edge stays live and its own end bounds it like a world-time
+            # end, so the newer-candidate step can only move invalid_at earlier, never later.
+            world_end_utc = own_end_utc
+        elif resolved_edge.expired_at is None:
+            # Re-checked: the awaits above can yield to another task that shares this edge.
+            resolved_edge.expired_at = now
+
+    # A candidate that starts later supersedes this edge, so expire this one instead.
+    if resolved_edge.expired_at is None:
+        invalidation_candidates.sort(key=lambda c: (c.valid_at is None, ensure_utc(c.valid_at)))
+        resolved_edge_valid_at_utc = ensure_utc(resolved_edge.valid_at)
+        for candidate in invalidation_candidates:
+            candidate_valid_at_utc = ensure_utc(candidate.valid_at)
+            if candidate_valid_at_utc is None:
+                continue
+            # A world-ended fact is superseded only from inside its window.
+            if world_end_utc is not None and candidate_valid_at_utc >= world_end_utc:
+                continue
+            if resolved_edge_valid_at_utc is None:
+                if world_end_utc is not None:
+                    # Undated start: the window is open, so an in-window contradiction
+                    # expires it as upstream would, without inventing a truncation date.
+                    if not await invalidation_allowed(
+                        resolved_edge, candidate, EdgeInvalidationReason.NEWER_CANDIDATE
+                    ):
+                        continue
+                    # The await may have let another task end this shared edge.
+                    if resolved_edge.expired_at is not None:
+                        break
+                    resolved_edge.expired_at = now
+                    break
+                continue
+            if candidate_valid_at_utc > resolved_edge_valid_at_utc:
+                if not await invalidation_allowed(
+                    resolved_edge, candidate, EdgeInvalidationReason.NEWER_CANDIDATE
+                ):
+                    continue
+                # The await may have let another task end this shared edge. Keep the earlier
+                # end: never later than either sequential (no-hook) order would leave it.
+                if resolved_edge.expired_at is not None:
+                    current_end_utc = ensure_utc(resolved_edge.invalid_at)
+                    if current_end_utc is None or candidate_valid_at_utc < current_end_utc:
+                        resolved_edge.invalid_at = candidate.valid_at
+                    break
+                resolved_edge.invalid_at = candidate.valid_at
+                resolved_edge.expired_at = now
+                break
+
+    # Only pairs the hook allowed are passed on; resolve_edge_contradictions re-checks the
+    # predicate, so a candidate whose dates changed during an await is skipped, not ended.
+    # The cause is the new mention (extracted_edge), never a stored duplicate it matched.
+    contradiction_candidates = invalidation_candidates
+    if edge_invalidation_hook is not None:
+        contradiction_candidates = []
+        for candidate in invalidation_candidates:
+            if _contradiction_invalidates(candidate, resolved_edge) and await invalidation_allowed(
+                candidate, extracted_edge, EdgeInvalidationReason.CONTRADICTION
+            ):
+                contradiction_candidates.append(candidate)
+    return resolve_edge_contradictions(resolved_edge, contradiction_candidates)
+
+
+def _contradiction_invalidates(edge: EntityEdge, resolved_edge: EntityEdge) -> bool:
+    """True when ``resolved_edge`` invalidates ``edge`` (the mutating branch below)."""
+    # (Edge invalid before new edge becomes valid) or (new edge invalid before edge becomes valid)
+    edge_invalid_at_utc = ensure_utc(edge.invalid_at)
+    resolved_edge_valid_at_utc = ensure_utc(resolved_edge.valid_at)
+    edge_valid_at_utc = ensure_utc(edge.valid_at)
+    resolved_edge_invalid_at_utc = ensure_utc(resolved_edge.invalid_at)
+
+    if (
+        edge_invalid_at_utc is not None
+        and resolved_edge_valid_at_utc is not None
+        and edge_invalid_at_utc <= resolved_edge_valid_at_utc
+    ) or (
+        edge_valid_at_utc is not None
+        and resolved_edge_invalid_at_utc is not None
+        and resolved_edge_invalid_at_utc <= edge_valid_at_utc
+    ):
+        return False
+    return (
+        edge_valid_at_utc is not None
+        and resolved_edge_valid_at_utc is not None
+        and edge_valid_at_utc < resolved_edge_valid_at_utc
+    )
+
+
 def resolve_edge_contradictions(
     resolved_edge: EntityEdge, invalidation_candidates: list[EntityEdge]
 ) -> list[EntityEdge]:
@@ -835,28 +1033,8 @@ def resolve_edge_contradictions(
     # Determine which contradictory edges need to be expired
     invalidated_edges: list[EntityEdge] = []
     for edge in invalidation_candidates:
-        # (Edge invalid before new edge becomes valid) or (new edge invalid before edge becomes valid)
-        edge_invalid_at_utc = ensure_utc(edge.invalid_at)
-        resolved_edge_valid_at_utc = ensure_utc(resolved_edge.valid_at)
-        edge_valid_at_utc = ensure_utc(edge.valid_at)
-        resolved_edge_invalid_at_utc = ensure_utc(resolved_edge.invalid_at)
-
-        if (
-            edge_invalid_at_utc is not None
-            and resolved_edge_valid_at_utc is not None
-            and edge_invalid_at_utc <= resolved_edge_valid_at_utc
-        ) or (
-            edge_valid_at_utc is not None
-            and resolved_edge_invalid_at_utc is not None
-            and resolved_edge_invalid_at_utc <= edge_valid_at_utc
-        ):
-            continue
         # New edge invalidates edge
-        elif (
-            edge_valid_at_utc is not None
-            and resolved_edge_valid_at_utc is not None
-            and edge_valid_at_utc < resolved_edge_valid_at_utc
-        ):
+        if _contradiction_invalidates(edge, resolved_edge):
             edge.invalid_at = resolved_edge.valid_at
             edge.expired_at = edge.expired_at if edge.expired_at is not None else utc_now()
             invalidated_edges.append(edge)
@@ -922,6 +1100,8 @@ async def resolve_extracted_edge(
     edge_type_candidates: dict[str, type[BaseModel]] | None = None,
     *,
     preserved_attributes: frozenset[str] = frozenset(),
+    edge_expiry_hook: EdgeExpiryHook | None = None,
+    edge_invalidation_hook: EdgeInvalidationHook | None = None,
 ) -> tuple[EntityEdge, list[EntityEdge], list[EntityEdge]]:
     """Fully resolve one edge on its own: dedupe it, date it, then apply contradictions.
 
@@ -938,7 +1118,14 @@ async def resolve_extracted_edge(
     )
     if candidates is None:
         return resolved_edge, [], duplicate_edges
-    invalidated_edges = apply_temporal_invalidation(resolved_edge, candidates)
+    invalidated_edges = await apply_temporal_invalidation_with_hooks(
+        resolved_edge,
+        candidates,
+        extracted_edge,
+        episode,
+        **edge_expiry_kwargs(edge_expiry_hook),
+        **edge_invalidation_kwargs(edge_invalidation_hook),
+    )
     return resolved_edge, invalidated_edges, duplicate_edges
 
 
@@ -1174,6 +1361,18 @@ async def _dedupe_extracted_edge(
         append_episode_provenance(resolved_edge)
 
     invalidation_candidates: list[EntityEdge] = decision.contradicted
+
+    # The edge being saved never contradicts its own stored copy. A caller that supplies the uuid
+    # gets that copy back as a candidate; invalidating it would send two copies with different
+    # facts to the save. Extracted edges have fresh uuids, so nothing changes for them.
+    if any(c.uuid == resolved_edge.uuid for c in invalidation_candidates):
+        logger.info(
+            'Dropped the stored copy of edge %s from its own invalidation candidates',
+            resolved_edge.uuid,
+        )
+        invalidation_candidates = [
+            c for c in invalidation_candidates if c.uuid != resolved_edge.uuid
+        ]
 
     # Stored values of caller-owned keys on a duplicate; a new edge clears as upstream.
     kept = (
