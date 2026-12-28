@@ -1045,12 +1045,9 @@ async def get_status() -> StatusResponse:
     try:
         client = await graphiti_service.get_client()
 
-        # Test database connection with a simple query
-        async with client.driver.session() as session:
-            result = await session.run('MATCH (n) RETURN count(n) as count')
-            # Consume the result to verify query execution
-            if result:
-                _ = [record async for record in result]
+        # Test database connection with a simple query. Session results differ by database;
+        # execute_query reads the result on all of them.
+        await client.driver.execute_query('MATCH (n) RETURN count(n) as count')
 
         # Use the provider from the service's config, not the global
         provider_name = graphiti_service.config.database.provider
