@@ -275,7 +275,8 @@ class GraphMaintenanceOperations:
 
         query_params: dict = {}
         query_filter = ''
-        if group_ids and len(group_ids) > 0:
+        # An empty list means no filter (as upstream); [''] is a real group and filters.
+        if group_ids is not None and len(group_ids) > 0:
             query_filter += '\nAND e.group_id IN $group_ids'
             query_params['group_ids'] = group_ids
 

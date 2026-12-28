@@ -58,7 +58,11 @@ def _build_relate_fulltext_query(
 ) -> str:
     validate_group_ids(group_ids)
 
-    group_ids_filter_list = [f'group_id:"{g}"' for g in group_ids] if group_ids is not None else []
+    # A Lucene clause group_id:"" matches nothing, so '' drops the clause; the Cypher
+    # `group_id IN $group_ids` filter still scopes the results.
+    group_ids_filter_list = (
+        [f'group_id:"{g}"' for g in group_ids] if group_ids and '' not in group_ids else []
+    )
     group_ids_filter = ''
     for item in group_ids_filter_list:
         group_ids_filter += item if not group_ids_filter else f' OR {item}'

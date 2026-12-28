@@ -288,10 +288,10 @@ async def test_graphiti_search_requires_group_ids():
         await client.search('query', group_ids=[])
 
     with pytest.raises(GroupIdValidationError):
-        await client.search('query', group_ids=[''])
+        await client.search('query', group_ids=[None])  # type: ignore[list-item]
 
     with pytest.raises(GroupIdValidationError):
-        await client.search('query', group_ids=['tenant', ''])
+        await client.search('query', group_ids=['tenant', None])  # type: ignore[list-item]
 
 
 @pytest.mark.asyncio
@@ -404,7 +404,7 @@ async def test_low_level_search_requires_keyword_group_ids():
         await search(SimpleNamespace(), 'query', ['tenant'], config=SearchConfig())
 
 
-@pytest.mark.parametrize('group_ids', [None, [], [''], ['tenant', '']])
+@pytest.mark.parametrize('group_ids', [None, [], [None], ['tenant', None]])
 @pytest.mark.asyncio
 async def test_low_level_search_rejects_missing_or_empty_group_ids(group_ids):
     with pytest.raises(GroupIdValidationError):

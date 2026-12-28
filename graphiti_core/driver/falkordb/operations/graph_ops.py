@@ -47,7 +47,8 @@ class FalkorGraphMaintenanceOperations(GraphMaintenanceOperations):
             group_driver = cast('FalkorDriver', falkor_driver.clone(database=group_id))
             if group_driver._init_task is not None:
                 await group_driver._init_task
-            await super().clear_data(group_driver, group_ids)
+            # '' names the caller's own graph, so leave another graph's '' group alone.
+            await super().clear_data(group_driver, [gid for gid in group_ids if gid != ''])
 
     async def build_indices_and_constraints(
         self,

@@ -27,7 +27,8 @@ from graphiti_core.helpers import require_group_id, require_group_ids
 
 def _namespace_for_group(namespace: Any, group_id: str) -> Any:
     driver = namespace._driver
-    if group_id == driver.database:
+    # '' is the graph the driver is on (no graph can be named '').
+    if group_id == '' or group_id == driver.database:
         return namespace
 
     scoped_driver = driver.clone(database=group_id)
@@ -79,7 +80,9 @@ def _validate_transaction_group(driver: Any, tx: Any, group_id: str) -> None:
     tx_graph_name = getattr(tx_graph, 'name', None)
     if not isinstance(tx_graph_name, str):
         tx_graph_name = driver.database
-    if tx_graph_name != group_id:
+    # '' means the driver's own graph, so a transaction on that graph may carry it.
+    expected_graph = driver.database if group_id == '' else group_id
+    if tx_graph_name != expected_graph:
         raise ValueError(
             f'A FalkorDB transaction applies to one graph and cannot be used for '
             f'group {group_id!r}.'

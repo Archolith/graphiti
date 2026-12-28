@@ -212,8 +212,11 @@ def validate_group_ids(group_ids: list[str] | None) -> bool:
 
 
 def require_group_id(group_id: str | None) -> str:
-    """Validate and return a required group id."""
-    if group_id is None or group_id == '':
+    """Validate and return a required group id.
+
+    The empty string is a real group id (a host's default group); only None is absent.
+    """
+    if group_id is None:
         raise GroupIdValidationError(group_id)
     validate_group_id(group_id)
     return group_id

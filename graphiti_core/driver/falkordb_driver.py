@@ -327,7 +327,8 @@ class FalkorDriver(GraphDriver):
         Return a shallow copy that uses a different FalkorDB graph.
         The clone reuses the same FalkorDB connection.
         """
-        if database == self._database:
+        # No graph can be named '', so the empty group is the graph this driver is on.
+        if database == '' or database == self._database:
             cloned = self
         elif database == self.default_group_id:
             cloned = FalkorDriver(falkor_db=self.client)

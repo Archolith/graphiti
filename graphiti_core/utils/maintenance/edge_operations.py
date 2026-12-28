@@ -228,7 +228,8 @@ async def extract_edges(
     )
     all_edges_data = ExtractedEdges(**llm_response).edges
 
-    edge_group_id = group_id or primary_episode.group_id
+    # '' is a real group id; fall back to the episode's group only when none was given.
+    edge_group_id = group_id if group_id is not None else primary_episode.group_id
 
     # Validate entity names; materialize dangling endpoints only for edges we keep
     edges_data: list[ExtractedEdge] = []
@@ -338,7 +339,7 @@ async def extract_edges(
             source_node_uuid=source_node_uuid,
             target_node_uuid=target_node_uuid,
             name=edge_data.relation_type,
-            group_id=group_id or primary_episode.group_id,
+            group_id=group_id if group_id is not None else primary_episode.group_id,
             fact=edge_data.fact,
             episodes=edge_episode_uuids,
             created_at=utc_now(),

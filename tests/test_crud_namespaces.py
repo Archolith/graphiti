@@ -84,7 +84,7 @@ async def test_edge_delete_by_group_id_validates_and_passes_tx(namespace_type, n
 
     operations.delete_by_group_id.assert_awaited_once_with(driver, 'group', tx=tx, batch_size=25)
     with pytest.raises(GroupIdValidationError):
-        await namespace.delete_by_group_id('')
+        await namespace.delete_by_group_id(None)  # type: ignore[arg-type]
     assert operations.delete_by_group_id.await_count == 1
 
 
@@ -104,7 +104,7 @@ async def test_community_edge_save_bulk_validates_and_passes_tx():
     await namespace.save_bulk([edge], tx=tx)
 
     operations.save_bulk.assert_awaited_once_with(driver, [edge], tx=tx)
-    invalid_edge = edge.model_copy(update={'group_id': ''})
+    invalid_edge = edge.model_copy(update={'group_id': None})
     with pytest.raises(GroupIdValidationError):
         await namespace.save_bulk([invalid_edge])
     assert operations.save_bulk.await_count == 1
@@ -157,7 +157,7 @@ async def test_entity_update_propagates_not_found_and_rejects_empty_updates():
     with pytest.raises(ValueError):
         await namespace.update(node.uuid, group_id='group')
     with pytest.raises(GroupIdValidationError):
-        await namespace.update(node.uuid, group_id='', name='after')
+        await namespace.update(node.uuid, group_id=None, name='after')
     operations.get_by_uuid.assert_not_awaited()
 
     operations.get_by_uuid.side_effect = NodeNotFoundError(node.uuid)
@@ -190,7 +190,7 @@ async def test_episode_update_validates_and_propagates_not_found():
     with pytest.raises(ValueError):
         await namespace.update(node.uuid, group_id='group')
     with pytest.raises(GroupIdValidationError):
-        await namespace.update(node.uuid, group_id='', metadata={})
+        await namespace.update(node.uuid, group_id=None, metadata={})
     operations.get_by_uuid.assert_not_awaited()
 
     operations.get_by_uuid.side_effect = NodeNotFoundError(node.uuid)
@@ -261,7 +261,7 @@ async def test_entity_edge_update_propagates_not_found_and_rejects_empty_updates
     with pytest.raises(ValueError):
         await namespace.update(edge.uuid, group_id='group')
     with pytest.raises(GroupIdValidationError):
-        await namespace.update(edge.uuid, group_id='', fact='new')
+        await namespace.update(edge.uuid, group_id=None, fact='new')
     operations.get_by_uuid.assert_not_awaited()
 
     operations.get_by_uuid.side_effect = EdgeNotFoundError(edge.uuid)
