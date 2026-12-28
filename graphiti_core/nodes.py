@@ -17,9 +17,11 @@ limitations under the License.
 import json
 import logging
 from abc import ABC
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from enum import Enum
 from time import time
+from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
 
@@ -124,8 +126,21 @@ class EntityNode(Node):
         default={}, description='Additional attributes of the node. Dependent on node labels'
     )
 
+    @field_validator('summary', mode='before')
+    @classmethod
+    def coerce_none_summary(cls, value: Any) -> Any:
+        # An explicit summary=None (e.g. a null from the extraction LLM) behaves
+        # the same as omission: the str default factory yields ''.
+        if value is None:
+            return ''
+        return value
+
     async def generate_name_embedding(self, embedder: EmbedderClient):
         start = time()
+        # Assignment-based construction paths can leave name as None; embedding
+        # must degrade to the empty string instead of crashing on .replace.
+        if self.name is None:
+            self.name = ''
         text = self.name.replace('\n', ' ')
         self.name_embedding = await embedder.create(input_data=[text])
         end = time()
@@ -142,6 +157,8 @@ class CommunityNode(Node):
 
     async def generate_name_embedding(self, embedder: EmbedderClient):
         start = time()
+        if self.name is None:
+            self.name = ''
         text = self.name.replace('\n', ' ')
         self.name_embedding = await embedder.create(input_data=[text])
         end = time()
@@ -195,8 +212,75 @@ def get_episodic_node_from_record(record: Any) -> EpisodicNode:
     )
 
 
+# Entity-record tolerance.
+#
+# Process-level group-id resolver for entity records whose stored group_id is
+# null. Registration is startup configuration, not per-record patching. The
+# resolver receives a read-only mapping over an isolated snapshot of the record
+# and returns a str (authoritative, including '') or None. With no resolver set,
+# or when it returns None, a null group_id behaves as in upstream 1.0.1. A
+# group_id that is present, including '', is never passed to the resolver.
+EntityRecordGroupIdResolver = Callable[[Mapping[str, Any]], str | None]
+
+_entity_record_group_id_resolver: EntityRecordGroupIdResolver | None = None
+
+_DIAGNOSTIC_BOUND = 512
+_logged_null_group_keys: set[str] = set()
+_logged_repaired_timestamp_keys: set[str] = set()
+_LEGACY_UTC_SUFFIX = 'Z[UTC]'
+
+
+def set_entity_record_group_id_resolver(resolver: EntityRecordGroupIdResolver | None) -> None:
+    """Register (or reset with None) the process-level entity-record group-id resolver."""
+    global _entity_record_group_id_resolver
+    if resolver is not None and not callable(resolver):
+        raise TypeError(f'group-id resolver must be callable or None, got {type(resolver)!r}')
+    _entity_record_group_id_resolver = resolver
+
+
+def _record_log_key(record: Mapping[str, Any]) -> str:
+    key = record.get('uuid') or record.get('name')
+    return str(key) if key is not None else '<unknown>'
+
+
+def _log_once(seen: set[str], key: str, message: str) -> None:
+    if key in seen:
+        return
+    if len(seen) >= _DIAGNOSTIC_BOUND:
+        seen.pop()
+    seen.add(key)
+    logger.warning(message)
+
+
+def _resolver_snapshot(record: dict[str, Any]) -> Mapping[str, Any]:
+    # Return-value-only authority: the resolver gets a read-only mapping over its own
+    # snapshot, with nested containers copied so nested mutation stays isolated.
+    snapshot = dict(record)
+    if isinstance(snapshot.get('attributes'), dict):
+        snapshot['attributes'] = dict(snapshot['attributes'])
+    if snapshot.get('labels') is not None:
+        snapshot['labels'] = list(snapshot['labels'])
+    return MappingProxyType(snapshot)
+
+
+def _repair_created_at(record: dict[str, Any], log_key: str) -> Any:
+    created_at = record.get('created_at')
+    if isinstance(created_at, str) and created_at.endswith(_LEGACY_UTC_SUFFIX):
+        original = created_at
+        created_at = created_at[: -len(_LEGACY_UTC_SUFFIX)] + '+00:00'
+        record['created_at'] = created_at
+        _log_once(
+            _logged_repaired_timestamp_keys,
+            log_key,
+            f'entity record {log_key}: repaired legacy timestamp {original!r} to {created_at!r}',
+        )
+    return created_at
+
+
 def get_entity_node_from_record(record: Any) -> EntityNode:
-    attributes = record['attributes']
+    # Defensive copy: never mutate the caller-owned record, its attributes, or labels.
+    record = dict(record)
+    attributes = dict(record['attributes'])
     attributes.pop('uuid', None)
     attributes.pop('name', None)
     attributes.pop('group_id', None)
@@ -205,8 +289,28 @@ def get_entity_node_from_record(record: Any) -> EntityNode:
     attributes.pop('created_at', None)
     attributes.pop('labels', None)
 
-    labels = record.get('labels', [])
+    labels = record.get('labels')
+    labels = list(labels) if labels is not None else []
+    record['attributes'] = attributes
+    record['labels'] = labels
+
+    log_key = _record_log_key(record)
     group_id = record.get('group_id')
+    if group_id is None and _entity_record_group_id_resolver is not None:
+        resolved = _entity_record_group_id_resolver(_resolver_snapshot(record))
+        if resolved is not None and not isinstance(resolved, str):
+            raise TypeError(f'group-id resolver must return str or None, got {type(resolved)!r}')
+        if resolved is not None:
+            group_id = resolved
+            record['group_id'] = group_id
+            _log_once(
+                _logged_null_group_keys,
+                log_key,
+                f'entity record {log_key}: null group_id repaired to {group_id!r}',
+            )
+
+    created_at = _repair_created_at(record, log_key)
+
     if 'Entity_' + group_id.replace('-', '') in labels:
         labels.remove('Entity_' + group_id.replace('-', ''))
 
@@ -216,7 +320,7 @@ def get_entity_node_from_record(record: Any) -> EntityNode:
         name_embedding=record.get('name_embedding'),
         group_id=group_id,
         labels=labels,
-        created_at=parse_db_date(record['created_at']),  # type: ignore
+        created_at=parse_db_date(created_at),  # type: ignore
         summary=record['summary'],
         attributes=attributes,
     )

@@ -19,36 +19,20 @@ from typing import Any
 
 from graphiti_core.edges import EntityEdge, strip_entity_edge_reserved_keys
 from graphiti_core.helpers import parse_db_date
-from graphiti_core.nodes import CommunityNode, EntityNode, EpisodeType, EpisodicNode
+from graphiti_core.nodes import (
+    CommunityNode,
+    EntityNode,
+    EpisodeType,
+    EpisodicNode,
+    get_entity_node_from_record,
+)
 
 
 def entity_node_from_record(record: Any) -> EntityNode:
     """Parse an entity node from a database record."""
-    attributes = record['attributes']
-    attributes.pop('uuid', None)
-    attributes.pop('name', None)
-    attributes.pop('group_id', None)
-    attributes.pop('name_embedding', None)
-    attributes.pop('summary', None)
-    attributes.pop('created_at', None)
-    attributes.pop('labels', None)
-
-    labels = record.get('labels', [])
-    group_id = record.get('group_id')
-    dynamic_label = 'Entity_' + group_id.replace('-', '')
-    if dynamic_label in labels:
-        labels.remove(dynamic_label)
-
-    return EntityNode(
-        uuid=record['uuid'],
-        name=record['name'],
-        name_embedding=record.get('name_embedding'),
-        group_id=group_id,
-        labels=labels,
-        created_at=parse_db_date(record['created_at']),  # type: ignore[arg-type]
-        summary=record['summary'],
-        attributes=attributes,
-    )
+    # One implementation so the null-group-id resolver and the defensive copy apply to
+    # every driver, not only the ones that call nodes.get_entity_node_from_record.
+    return get_entity_node_from_record(record)
 
 
 def entity_edge_from_record(record: Any) -> EntityEdge:
