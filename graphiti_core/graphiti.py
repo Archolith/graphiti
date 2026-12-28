@@ -134,11 +134,33 @@ from graphiti_core.utils.text_utils import (
 )
 
 if TYPE_CHECKING:
+    from graphiti_core.candidate_filter import CandidateFilterHook
+    from graphiti_core.identity_gate import IdentityGateHook
     from graphiti_core.ingestion.change_set import ResolutionTrace
     from graphiti_core.ingestion.config import ConcurrentIngestionConfig
     from graphiti_core.ingestion.scheduler import ConcurrentIngestor
+    from graphiti_core.node_pre_resolution import NodePreResolutionHook
 
 logger = logging.getLogger(__name__)
+
+# The node-resolution hooks. They run only in the serial `add_episode`; every other entry
+# point refuses them (`Graphiti._reject_fork_hooks`). Later hooks join this one list.
+_FORK_HOOK_NAMES = ('identity_gate_hook', 'candidate_filter_hook', 'node_pre_resolution_hook')
+
+
+def reject_fork_hooks(graphiti: Any, operation: str) -> None:
+    """Raise `ValueError` naming `operation` and the hooks set on `graphiti`.
+
+    A free function so the scheduler can call it on any object; objects without the
+    attributes (test doubles) have no hooks set.
+    """
+    set_hooks = [name for name in _FORK_HOOK_NAMES if getattr(graphiti, name, None) is not None]
+    if set_hooks:
+        raise ValueError(
+            f'{operation} does not support {", ".join(set_hooks)}; '
+            'the hooks run only in serial add_episode'
+        )
+
 
 # Episode text is packed under 100k characters. The assembled prompt adds the
 # existing summary (up to SAGA_SUMMARY_MAX_CHARS), template, and schema on top
@@ -245,6 +267,11 @@ def _default_llm_runtime() -> LLMRuntime:
 
 
 class Graphiti:
+    # Class defaults, so an object made by `Graphiti.__new__` has no hooks.
+    identity_gate_hook: 'IdentityGateHook | None' = None
+    candidate_filter_hook: 'CandidateFilterHook | None' = None
+    node_pre_resolution_hook: 'NodePreResolutionHook | None' = None
+
     def __init__(
         self,
         graph_driver: GraphDriver,
@@ -257,6 +284,9 @@ class Graphiti:
         trace_span_prefix: str = 'graphiti',
         llm_runtime: LLMRuntime | None = None,
         concurrent_ingestion: 'ConcurrentIngestionConfig | None' = None,
+        identity_gate_hook: 'IdentityGateHook | None' = None,
+        candidate_filter_hook: 'CandidateFilterHook | None' = None,
+        node_pre_resolution_hook: 'NodePreResolutionHook | None' = None,
     ):
         """
         Initialize a Graphiti instance.
@@ -318,6 +348,18 @@ class Graphiti:
             resolution of many units of one ``group_id`` at the same time, and they
             commit the units in sequence order. With the default ``None``, the two
             methods run serial ingestion.
+        identity_gate_hook : IdentityGateHook | None, optional
+            Gates each node merge that the dedupe model proposes
+            (see ``graphiti_core.identity_gate``).
+        candidate_filter_hook : CandidateFilterHook | None, optional
+            Removes candidates from the dedupe pool of an extracted node
+            (see ``graphiti_core.candidate_filter``).
+        node_pre_resolution_hook : NodePreResolutionHook | None, optional
+            Resolves an extracted node before any candidate search
+            (see ``graphiti_core.node_pre_resolution``).
+
+            The three hooks run only in serial ``add_episode``. ``add_episode_bulk``,
+            ``add_triplet`` and concurrent ingestion raise ``ValueError`` when one is set.
 
         Returns
         -------
@@ -364,6 +406,10 @@ class Graphiti:
         # and the state store are made on the first call that uses the mode.
         self.concurrent_ingestion = concurrent_ingestion
         self._concurrent_ingestor: ConcurrentIngestor | None = None
+
+        self.identity_gate_hook = identity_gate_hook
+        self.candidate_filter_hook = candidate_filter_hook
+        self.node_pre_resolution_hook = node_pre_resolution_hook
 
         # Initialize namespace API (graphiti.nodes.entity.save(), etc.)
         self.nodes = NodeNamespace(self.driver, self.embedder)
@@ -455,6 +501,24 @@ class Graphiti:
         if concurrent_ingestion is not None and concurrent_ingestion.state_store is not None:
             await concurrent_ingestion.state_store.close()
         await self.driver.close()
+
+    def _reject_fork_hooks(self, operation: str) -> None:
+        """Raise `ValueError` when a node hook is set and `operation` would not run it.
+
+        Call it before any read, write or model call, so a refused call changes nothing.
+        """
+        reject_fork_hooks(self, operation)
+
+    def _node_hook_kwargs(self) -> dict[str, Any]:
+        """The set node hooks as keywords for `resolve_extracted_nodes` (none when unset)."""
+        kwargs: dict[str, Any] = {}
+        if self.identity_gate_hook is not None:
+            kwargs['identity_gate_hook'] = self.identity_gate_hook
+        if self.candidate_filter_hook is not None:
+            kwargs['candidate_filter_hook'] = self.candidate_filter_hook
+        if self.node_pre_resolution_hook is not None:
+            kwargs['node_pre_resolution_hook'] = self.node_pre_resolution_hook
+        return kwargs
 
     def _concurrent_ingestion_enabled(self, group_id: str) -> bool:
         """Return True when a call for the graph must use concurrent ingestion."""
@@ -784,6 +848,7 @@ class Graphiti:
             previous_episodes,
             entity_types,
             identity_properties=identity_properties or None,
+            **self._node_hook_kwargs(),
         )
 
         return nodes, uuid_map, duplicates, node_episode_index_map
@@ -833,6 +898,7 @@ class Graphiti:
             previous_episodes,
             entity_types,
             identity_properties=identity_properties or None,
+            **self._node_hook_kwargs(),
             **trace_kwargs,
         )
         uuid_map.update(materialized_uuid_map)
@@ -1489,6 +1555,9 @@ class Graphiti:
         # Resolve the driver and clients for this group without changing the shared driver.
         group_id, driver, clients = self._resolve_request_scope(group_id)
 
+        if self._concurrent_ingestion_enabled(group_id):
+            self._reject_fork_hooks('add_episode with concurrent ingestion')
+
         await _validate_saga_scope(saga, group_id, driver)
         if saga is not None and saga_previous_episode_uuid is not None:
             await get_episode_by_uuid(driver, saga_previous_episode_uuid, group_id=group_id)
@@ -1599,6 +1668,7 @@ class Graphiti:
                     previous_episodes,
                     entity_types,
                     identity_properties=identity_properties,
+                    **self._node_hook_kwargs(),
                 )
 
                 # Extract and resolve edges before node attribute extraction
@@ -1760,6 +1830,8 @@ class Graphiti:
         ``resolve_extracted_edges`` just like in ``add_episode``, and any invalidated
         edges are persisted alongside the newly resolved ones.
         """
+        # Serial and concurrent bulk resolve nodes without the hooks, so refuse them up front.
+        self._reject_fork_hooks('add_episode_bulk')
         if self.concurrent_ingestion is not None:
             concurrent_group_id, concurrent_driver, _ = self._resolve_request_scope(group_id)
             if self._concurrent_ingestion_enabled(concurrent_group_id):
@@ -2188,6 +2260,7 @@ class Graphiti:
         Pass ``identity_properties`` to match caller-provided node attributes against
         existing entities. The caller must supply these attributes on the nodes.
         """
+        self._reject_fork_hooks('add_triplet')
         group_id = require_group_id(edge.group_id)
         require_group_id(source_node.group_id)
         require_group_id(target_node.group_id)

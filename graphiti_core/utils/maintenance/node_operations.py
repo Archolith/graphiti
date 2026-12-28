@@ -15,16 +15,35 @@ limitations under the License.
 """
 
 import logging
+from dataclasses import dataclass
 from time import time
 from types import new_class
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
+from graphiti_core.candidate_filter import (
+    CandidateFilterContext,
+    CandidateFilterDecision,
+    CandidateFilterHook,
+    evaluate_candidate_filter_decision,
+)
 from graphiti_core.edges import EntityEdge
+from graphiti_core.errors import GraphitiRequestTooLargeError
 from graphiti_core.graphiti_types import GraphitiClients, generate_prompt_response
 from graphiti_core.helpers import decode_nested_attribute_values, semaphore_gather
+from graphiti_core.identity_gate import (
+    IdentityGateContext,
+    IdentityGateDecision,
+    IdentityGateHook,
+    evaluate_identity_decision,
+)
 from graphiti_core.llm_client.config import ModelSize
+from graphiti_core.node_pre_resolution import (
+    NodePreResolutionContext,
+    NodePreResolutionHook,
+    evaluate_pre_resolution_result,
+)
 from graphiti_core.nodes import (
     NODE_DEDUP_CANDIDATE_LIMIT,
     EntityNode,
@@ -670,7 +689,44 @@ def _commit_resolution(
     state.duplicate_pairs.extend(duplicate_pairs)
 
 
-async def _resolve_with_llm(
+async def _apply_candidate_filter(
+    candidate_filter_hook: CandidateFilterHook,
+    extracted_node: EntityNode,
+    candidates: list[EntityNode],
+) -> list[EntityNode]:
+    """Apply the candidate-filter hook once per candidate; keep order, drop EXCLUDE.
+
+    The input is already deduplicated by `_merge_candidate_nodes`. The hook context borrows
+    the node objects (read-only by contract).
+    """
+    filtered: list[EntityNode] = []
+    for candidate in candidates:
+        decision = evaluate_candidate_filter_decision(
+            await candidate_filter_hook.filter_candidate(
+                CandidateFilterContext(extracted_node=extracted_node, candidate_node=candidate)
+            )
+        )
+        if decision is CandidateFilterDecision.INCLUDE:
+            filtered.append(candidate)
+    return filtered
+
+
+@dataclass
+class _FilterScope:
+    """Per-call filter state for the dedupe step; never stored on nodes or in module state.
+
+    The dedupe prompt lists the merged candidates of all unresolved nodes, so the model can
+    pick a candidate that the filter never allowed for the node it answers for. `pool` has the
+    candidate uuids each extracted index may resolve to, `excluded` those the filter refused.
+    Both are shared by the halves of a bisection, so a verdict is made once per pair.
+    """
+
+    hook: CandidateFilterHook
+    pool: dict[int, set[str]]
+    excluded: dict[int, set[str]]
+
+
+async def _request_dedupe_resolutions(
     extracted_nodes: list[EntityNode],
     indexes: DedupCandidateIndexes,
     state: DedupResolutionState,
@@ -679,15 +735,12 @@ async def _resolve_with_llm(
     entity_types: dict[str, type[BaseModel]] | None,
     *,
     clients: GraphitiClients,
-) -> None:
-    """Escalate unresolved nodes to the dedupe prompt so the LLM can select or reject duplicates.
+) -> list[NodeDuplicate]:
+    """Send the dedupe prompt for the current unresolved indices and return the raw answers.
 
-    The guardrails below defensively ignore malformed or duplicate LLM responses so the
-    ingestion workflow remains deterministic even when the model misbehaves.
+    This is the only model request of the dedupe step. It changes no state, so a caller may
+    retry it after `GraphitiRequestTooLargeError` without running a hook twice.
     """
-    if not state.unresolved_indices:
-        return
-
     entity_types_dict: dict[str, type[BaseModel]] = entity_types if entity_types is not None else {}
 
     llm_extracted_nodes = [extracted_nodes[i] for i in state.unresolved_indices]
@@ -721,11 +774,6 @@ async def _resolve_with_llm(
         for i, candidate in enumerate(indexes.existing_nodes)
     ]
 
-    # Build candidate_id -> node mapping for resolving duplicates by ID
-    candidates_by_id: dict[int, EntityNode] = {
-        i: node for i, node in enumerate(indexes.existing_nodes)
-    }
-
     context = {
         'extracted_nodes': extracted_nodes_context,
         'existing_nodes': existing_nodes_context,
@@ -752,8 +800,30 @@ async def _resolve_with_llm(
         max_tokens=dedupe_nodes_max_tokens,
     )
 
-    node_resolutions: list[NodeDuplicate] = NodeResolutions(**llm_response).entity_resolutions
+    return NodeResolutions(**llm_response).entity_resolutions
 
+
+async def _apply_dedupe_resolutions(
+    node_resolutions: list[NodeDuplicate],
+    extracted_nodes: list[EntityNode],
+    indexes: DedupCandidateIndexes,
+    state: DedupResolutionState,
+    episode: EpisodicNode | None,
+    previous_episodes: list[EpisodicNode] | None,
+    entity_types: dict[str, type[BaseModel]] | None,
+    identity_gate_hook: IdentityGateHook | None = None,
+    identity_gate_edges: list[EntityEdge] | None = None,
+    filter_scope: _FilterScope | None = None,
+) -> None:
+    """Commit the model's answers into `state`, with the hooks in between.
+
+    The guardrails below defensively ignore malformed or duplicate LLM responses so the
+    ingestion workflow remains deterministic even when the model misbehaves.
+    """
+    # candidate_id -> node mapping for resolving duplicates by ID
+    candidates_by_id: dict[int, EntityNode] = {
+        i: node for i, node in enumerate(indexes.existing_nodes)
+    }
     valid_relative_range = range(len(state.unresolved_indices))
     processed_relative_ids: set[int] = set()
 
@@ -804,9 +874,31 @@ async def _resolve_with_llm(
         if duplicate_candidate_id < 0:
             resolved_node = extracted_node
         elif duplicate_candidate_id in candidates_by_id:
-            resolved_node = promote_resolved_node(
-                extracted_node, candidates_by_id[duplicate_candidate_id], entity_types
+            candidate_node = candidates_by_id[duplicate_candidate_id]
+            allowed = await _candidate_allowed_for_node(
+                filter_scope, original_index, extracted_node, candidate_node
             )
+            if allowed and identity_gate_hook is not None:
+                decision = evaluate_identity_decision(
+                    await identity_gate_hook.evaluate_identity_gate(
+                        IdentityGateContext(
+                            extracted_node=extracted_node,
+                            candidate_node=candidate_node,
+                            candidate_id=duplicate_candidate_id,
+                            episode=episode,
+                            previous_episodes=(
+                                previous_episodes if previous_episodes is not None else []
+                            ),
+                            edges=identity_gate_edges if identity_gate_edges is not None else [],
+                        )
+                    )
+                )
+                allowed = decision is IdentityGateDecision.ALLOW
+            if allowed:
+                # Promotion mutates the candidate, so it runs only after the gate said ALLOW.
+                resolved_node = promote_resolved_node(extracted_node, candidate_node, entity_types)
+            else:
+                resolved_node = extracted_node
         else:
             logger.warning(
                 'Invalid duplicate_candidate_id %d for extracted node %s; treating as no duplicate.',
@@ -821,6 +913,202 @@ async def _resolve_with_llm(
             state.duplicate_pairs.append((extracted_node, resolved_node))
 
 
+async def _candidate_allowed_for_node(
+    filter_scope: _FilterScope | None,
+    index: int,
+    extracted_node: EntityNode,
+    candidate: EntityNode,
+) -> bool:
+    """Whether the model's pick may resolve `extracted_node` under the candidate filter.
+
+    Without a filter this is always True. A pick outside the node's own filtered pool was
+    listed only for another node: a pair the filter refused stays refused without a new
+    call, and a pair it never saw is judged once and remembered.
+    """
+    if filter_scope is None or candidate.uuid in filter_scope.pool.get(index, set()):
+        return True
+    if candidate.uuid in filter_scope.excluded.get(index, set()):
+        logger.info(
+            'Dedupe picked candidate %s that the filter excluded for node %s; no duplicate.',
+            candidate.uuid,
+            extracted_node.uuid,
+        )
+        return False
+    decision = evaluate_candidate_filter_decision(
+        await filter_scope.hook.filter_candidate(
+            CandidateFilterContext(extracted_node=extracted_node, candidate_node=candidate)
+        )
+    )
+    if decision is CandidateFilterDecision.INCLUDE:
+        filter_scope.pool.setdefault(index, set()).add(candidate.uuid)
+        return True
+    filter_scope.excluded.setdefault(index, set()).add(candidate.uuid)
+    logger.info(
+        'Dedupe picked candidate %s that the filter excluded for node %s; no duplicate.',
+        candidate.uuid,
+        extracted_node.uuid,
+    )
+    return False
+
+
+async def _resolve_with_llm(
+    extracted_nodes: list[EntityNode],
+    indexes: DedupCandidateIndexes,
+    state: DedupResolutionState,
+    episode: EpisodicNode | None,
+    previous_episodes: list[EpisodicNode] | None,
+    entity_types: dict[str, type[BaseModel]] | None,
+    identity_gate_hook: IdentityGateHook | None = None,
+    identity_gate_edges: list[EntityEdge] | None = None,
+    *,
+    clients: GraphitiClients,
+    filter_scope: _FilterScope | None = None,
+) -> None:
+    """Escalate unresolved nodes to the dedupe prompt so the LLM can select or reject duplicates.
+
+    One request, no bisection (see `_resolve_unresolved_indices`). With `identity_gate_hook`,
+    each valid proposed merge is gated before the candidate is promoted.
+    """
+    if not state.unresolved_indices:
+        return
+    node_resolutions = await _request_dedupe_resolutions(
+        extracted_nodes,
+        indexes,
+        state,
+        episode,
+        previous_episodes,
+        entity_types,
+        clients=clients,
+    )
+    await _apply_dedupe_resolutions(
+        node_resolutions,
+        extracted_nodes,
+        indexes,
+        state,
+        episode,
+        previous_episodes,
+        entity_types,
+        identity_gate_hook,
+        identity_gate_edges,
+        filter_scope,
+    )
+
+
+async def _resolve_unresolved_indices(
+    extracted_nodes: list[EntityNode],
+    candidate_nodes_by_extracted: list[list[EntityNode]],
+    state: DedupResolutionState,
+    episode: EpisodicNode | None,
+    previous_episodes: list[EpisodicNode] | None,
+    entity_types: dict[str, type[BaseModel]] | None,
+    identity_gate_hook: IdentityGateHook | None,
+    identity_gate_edges: list[EntityEdge] | None,
+    *,
+    clients: GraphitiClients,
+    filter_scope: _FilterScope | None = None,
+) -> None:
+    """Resolve the current unresolved indices with the dedupe model, bisecting a too-large request.
+
+    On `GraphitiRequestTooLargeError` the unresolved indices are split at the midpoint and each
+    half is resolved on its own, with a candidate list built from that half's pools only. A
+    single node that is still too large propagates the error. The `try` covers the model
+    request alone: it changes no state, so the retry cannot run a hook twice. An error raised
+    by a hook or by result handling is outside it and propagates unchanged. Search, filtering
+    and similarity are not repeated.
+    """
+    if not state.unresolved_indices:
+        return
+
+    llm_candidate_nodes = _merge_candidate_nodes(
+        [
+            candidate
+            for idx in state.unresolved_indices
+            for candidate in candidate_nodes_by_extracted[idx]
+        ]
+    )
+    indexes = build_candidate_indexes(llm_candidate_nodes)
+    try:
+        node_resolutions = await _request_dedupe_resolutions(
+            extracted_nodes,
+            indexes,
+            state,
+            episode,
+            previous_episodes,
+            entity_types,
+            clients=clients,
+        )
+    except GraphitiRequestTooLargeError:
+        if len(state.unresolved_indices) == 1:
+            raise
+        midpoint = len(state.unresolved_indices) // 2
+        for subset in (state.unresolved_indices[:midpoint], state.unresolved_indices[midpoint:]):
+            # Shares the result containers with `state`, so every half commits into it.
+            sub_state = DedupResolutionState(
+                resolved_nodes=state.resolved_nodes,
+                uuid_map=state.uuid_map,
+                unresolved_indices=list(subset),
+                duplicate_pairs=state.duplicate_pairs,
+            )
+            await _resolve_unresolved_indices(
+                extracted_nodes,
+                candidate_nodes_by_extracted,
+                sub_state,
+                episode,
+                previous_episodes,
+                entity_types,
+                identity_gate_hook,
+                identity_gate_edges,
+                clients=clients,
+                filter_scope=filter_scope,
+            )
+        return
+
+    await _apply_dedupe_resolutions(
+        node_resolutions,
+        extracted_nodes,
+        indexes,
+        state,
+        episode,
+        previous_episodes,
+        entity_types,
+        identity_gate_hook,
+        identity_gate_edges,
+        filter_scope,
+    )
+
+
+async def _pre_resolve_nodes(
+    node_pre_resolution_hook: NodePreResolutionHook,
+    clients: GraphitiClients,
+    extracted_nodes: list[EntityNode],
+    episode: EpisodicNode | None,
+    previous_episodes: list[EpisodicNode] | None,
+    entity_types: dict[str, type[BaseModel]] | None,
+    edges: list[EntityEdge] | None,
+) -> dict[int, EntityNode]:
+    """Run the pre-resolution hook once per extracted node, before any search.
+
+    Returns extracted-node index -> caller-supplied node for the nodes that did not defer.
+    A bad return shape raises `TypeError`; a hook exception propagates unchanged.
+    """
+    pre_resolved: dict[int, EntityNode] = {}
+    for idx, node in enumerate(extracted_nodes):
+        result = await node_pre_resolution_hook.pre_resolve_node(
+            NodePreResolutionContext(
+                extracted_node=node,
+                clients=clients,
+                episode=episode,
+                previous_episodes=previous_episodes if previous_episodes is not None else [],
+                entity_types=entity_types,
+                edges=edges if edges is not None else [],
+            )
+        )
+        resolved = evaluate_pre_resolution_result(result)
+        if resolved is not None:
+            pre_resolved[idx] = resolved
+    return pre_resolved
+
+
 async def resolve_extracted_nodes(
     clients: GraphitiClients,
     extracted_nodes: list[EntityNode],
@@ -830,19 +1118,73 @@ async def resolve_extracted_nodes(
     existing_nodes_override: list[EntityNode] | None = None,
     identity_properties: dict[str, list[str]] | None = None,
     trace: 'ResolutionTrace | None' = None,
+    *,
+    identity_gate_hook: IdentityGateHook | None = None,
+    identity_gate_edges: list[EntityEdge] | None = None,
+    candidate_filter_hook: CandidateFilterHook | None = None,
+    node_pre_resolution_hook: NodePreResolutionHook | None = None,
+    node_pre_resolution_edges: list[EntityEdge] | None = None,
 ) -> tuple[list[EntityNode], dict[str, str], list[tuple[EntityNode, EntityNode]]]:
     """Resolve nodes with semantic retrieval first, then deterministic and LLM dedup.
+
+    Hooks (all optional; unset means upstream behaviour; see their modules):
+    - `node_pre_resolution_hook` runs once per node before any search. A RESOLVE node is left
+      out of every candidate lookup (identity properties, exact name, semantic), the filter,
+      the similarity rule and the dedupe model. Its edge evidence is
+      `node_pre_resolution_edges`, never `identity_gate_edges`.
+    - `candidate_filter_hook` runs once per unique candidate per node, before the similarity
+      rule and the dedupe prompt. An excluded candidate can never be chosen for that node,
+      also not when the model picks it from the merged candidate list of another node.
+    - `identity_gate_hook` gates each valid merge the dedupe model proposes; `identity_gate_edges`
+      is its edge evidence.
+    A dedupe request that is too large is split in halves (see `_resolve_unresolved_indices`).
 
     When `trace` is given, it records the candidates that each extracted node saw and
     one `PatchNode` operation for each extracted node that resolved to a candidate.
     """
-    candidate_nodes_by_extracted = await collect_candidate_nodes(
-        clients,
-        extracted_nodes,
-        existing_nodes_override=existing_nodes_override,
-        identity_properties=identity_properties,
-        entity_types=entity_types,
+    pre_resolved: dict[int, EntityNode] = {}
+    if node_pre_resolution_hook is not None:
+        pre_resolved = await _pre_resolve_nodes(
+            node_pre_resolution_hook,
+            clients,
+            extracted_nodes,
+            episode,
+            previous_episodes,
+            entity_types,
+            node_pre_resolution_edges,
+        )
+
+    # Pre-resolved nodes are not searched; pools are realigned with empty ones for them.
+    ordinary_nodes = [node for idx, node in enumerate(extracted_nodes) if idx not in pre_resolved]
+    searched_pools = (
+        await collect_candidate_nodes(
+            clients,
+            ordinary_nodes,
+            existing_nodes_override=existing_nodes_override,
+            identity_properties=identity_properties,
+            entity_types=entity_types,
+        )
+        if ordinary_nodes
+        else []
     )
+    searched_iter = iter(searched_pools)
+    candidate_nodes_by_extracted: list[list[EntityNode]] = [
+        [] if idx in pre_resolved else next(searched_iter) for idx in range(len(extracted_nodes))
+    ]
+    excluded_candidates: dict[int, set[str]] = {}
+    if candidate_filter_hook is not None:
+        unfiltered = candidate_nodes_by_extracted
+        candidate_nodes_by_extracted = [
+            await _apply_candidate_filter(candidate_filter_hook, node, candidates)
+            for node, candidates in zip(extracted_nodes, unfiltered, strict=True)
+        ]
+        for idx, (before, after) in enumerate(
+            zip(unfiltered, candidate_nodes_by_extracted, strict=True)
+        ):
+            kept = {candidate.uuid for candidate in after}
+            dropped = {candidate.uuid for candidate in before} - kept
+            if dropped:
+                excluded_candidates[idx] = dropped
 
     # The record is before the resolution, which promotes labels of candidates in memory.
     if trace is not None:
@@ -857,6 +1199,11 @@ async def resolve_extracted_nodes(
         entity_types,
         identity_properties,
         trace=trace,
+        identity_gate_hook=identity_gate_hook,
+        identity_gate_edges=identity_gate_edges,
+        pre_resolved=pre_resolved,
+        candidate_filter_hook=candidate_filter_hook,
+        excluded_candidates=excluded_candidates,
     )
 
 
@@ -870,16 +1217,34 @@ async def resolve_nodes_with_candidates(
     identity_properties: dict[str, list[str]] | None = None,
     *,
     trace: 'ResolutionTrace | None' = None,
+    identity_gate_hook: IdentityGateHook | None = None,
+    identity_gate_edges: list[EntityEdge] | None = None,
+    pre_resolved: dict[int, EntityNode] | None = None,
+    candidate_filter_hook: CandidateFilterHook | None = None,
+    excluded_candidates: dict[int, set[str]] | None = None,
 ) -> tuple[list[EntityNode], dict[str, str], list[tuple[EntityNode, EntityNode]]]:
     """Resolve nodes against given candidates: identity rule, similarity rule, then LLM.
 
     `candidate_nodes_by_extracted` has one candidate list for each extracted node.
+
+    `pre_resolved` (extracted-node index -> node, from the pre-resolution hook) is committed
+    first; the pools of those indices must be empty. `identity_gate_hook` gates each model
+    proposed merge. `candidate_filter_hook` is only used to judge a candidate that the model
+    picks for a node whose own pool lacks it; the pools must already be filtered, and
+    `excluded_candidates` (index -> uuids the filter refused) spares the repeat call.
     """
     state = DedupResolutionState(
         resolved_nodes=[None] * len(extracted_nodes),
         uuid_map={},
         unresolved_indices=[],
     )
+
+    for idx, resolved in (pre_resolved or {}).items():
+        extracted_node = extracted_nodes[idx]
+        state.resolved_nodes[idx] = resolved
+        state.uuid_map[extracted_node.uuid] = resolved.uuid
+        if resolved.uuid != extracted_node.uuid:
+            state.duplicate_pairs.append((extracted_node, resolved))
 
     for idx, (node, candidates) in enumerate(
         zip(extracted_nodes, candidate_nodes_by_extracted, strict=True)
@@ -930,14 +1295,29 @@ async def resolve_nodes_with_candidates(
             for idx in state.unresolved_indices:
                 trace.record_node_candidates(extracted_nodes[idx].uuid, llm_candidate_nodes)
             trace.node_llm_calls += 1
-        await _resolve_with_llm(
+        filter_scope = (
+            _FilterScope(
+                hook=candidate_filter_hook,
+                pool={
+                    idx: {candidate.uuid for candidate in candidates}
+                    for idx, candidates in enumerate(candidate_nodes_by_extracted)
+                },
+                excluded={idx: set(uuids) for idx, uuids in (excluded_candidates or {}).items()},
+            )
+            if candidate_filter_hook is not None
+            else None
+        )
+        await _resolve_unresolved_indices(
             extracted_nodes,
-            build_candidate_indexes(llm_candidate_nodes),
+            candidate_nodes_by_extracted,
             state,
             episode,
             previous_episodes,
             entity_types,
+            identity_gate_hook,
+            identity_gate_edges,
             clients=clients,
+            filter_scope=filter_scope,
         )
 
     if not state.unresolved_indices and not any(candidate_nodes_by_extracted):
@@ -1038,6 +1418,9 @@ async def extract_attributes_only_from_nodes(
     for node in nodes:
         entity_type = _entity_type_for_node(node, entity_types)
         if entity_type is None or len(entity_type.model_fields) == 0:
+            # No typed schema, no model call. Keep the stored attributes as a shallow copy, so
+            # the node never aliases a mapping its caller still holds.
+            node.attributes = dict(node.attributes or {})
             continue
         extraction_inputs.append((node, entity_type))
 

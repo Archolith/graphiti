@@ -193,8 +193,10 @@ class ConcurrentIngestor:
         saga_previous_episode_uuid: str | None,
         identity_properties: dict[str, list[str]] | None,
     ) -> 'AddEpisodeResults':
-        from graphiti_core.graphiti import AddEpisodeResults
+        from graphiti_core.graphiti import AddEpisodeResults, reject_fork_hooks
 
+        # Concurrent units do not run the node hooks; refuse before the first read or write.
+        reject_fork_hooks(self.graphiti, 'ConcurrentIngestor.add_episode')
         graphiti, store, config = self.graphiti, self.store, self.config
         state = self._group(group_id)
 
@@ -279,8 +281,9 @@ class ConcurrentIngestor:
         use_combined_extraction: bool,
         identity_properties: dict[str, list[str]] | None,
     ) -> 'AddBulkEpisodeResults':
-        from graphiti_core.graphiti import AddBulkEpisodeResults
+        from graphiti_core.graphiti import AddBulkEpisodeResults, reject_fork_hooks
 
+        reject_fork_hooks(self.graphiti, 'ConcurrentIngestor.add_episode_bulk')
         graphiti, store, config = self.graphiti, self.store, self.config
         state = self._group(group_id)
 
