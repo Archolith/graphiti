@@ -37,6 +37,7 @@ from .dedupe_edges import (
     DedupeEdgesPrompts,
     DefaultDedupeEdgesPrompts,
     EdgeDuplicate,
+    EdgeDuplicateBatch,
 )
 from .dedupe_nodes import (
     DedupeNodesPrompts,
@@ -94,10 +95,13 @@ PROMPT_GROUPS: dict[str, tuple[str, ...]] = {
         'extract_timestamps_batch',
     ),
     'extract_nodes_and_edges': ('extract_message',),
-    'dedupe_edges': ('resolve_edge',),
+    'dedupe_edges': ('resolve_edge', 'resolve_edges_batch'),
     'summarize_nodes': ('summarize_pair', 'summary_description'),
     'summarize_sagas': ('summarize_saga',),
 }
+
+# Prompts a duck-typed library may omit: the group method and its spec entry are optional.
+_OPTIONAL_PROMPTS: frozenset[str] = frozenset({'dedupe_edges.resolve_edges_batch'})
 
 
 def _builtin_specs() -> dict[str, PromptSpec]:
@@ -158,6 +162,10 @@ def _builtin_specs() -> dict[str, PromptSpec]:
         'dedupe_edges.resolve_edge': PromptSpec(
             name='dedupe_edges.resolve_edge',
             response_model=EdgeDuplicate,
+        ),
+        'dedupe_edges.resolve_edges_batch': PromptSpec(
+            name='dedupe_edges.resolve_edges_batch',
+            response_model=EdgeDuplicateBatch,
         ),
         'summarize_nodes.summarize_pair': PromptSpec(
             name='summarize_nodes.summarize_pair',
@@ -371,6 +379,8 @@ def get_prompt_builder(library: Any, prompt_name: str) -> ChatPromptFunction:
     if method_name not in PROMPT_GROUPS[group_name]:
         raise ValueError(f'Unknown prompt function for group {group_name}: {method_name}')
     group = getattr(library, group_name)
+    if not hasattr(group, method_name):
+        raise ValueError(f'Prompt library does not provide {prompt_name}')
     builder = getattr(group, method_name)
     if not callable(builder):
         raise ValueError(f'Prompt library function must be callable: {prompt_name}')
@@ -410,6 +420,8 @@ def validate_prompt_library(library: Any) -> None:
         group = getattr(library, group_name)
         for function_name in function_names:
             if not hasattr(group, function_name):
+                if f'{group_name}.{function_name}' in _OPTIONAL_PROMPTS:
+                    continue
                 raise ValueError(f'Prompt library missing function: {group_name}.{function_name}')
 
             function = getattr(group, function_name)
@@ -426,6 +438,8 @@ def validate_prompt_library(library: Any) -> None:
         raise ValueError('Prompt library specs must be a mapping')
     for name, spec in BUILTIN_PROMPT_SPECS.items():
         if name not in specs:
+            if name in _OPTIONAL_PROMPTS:
+                continue
             raise ValueError(f'Prompt library specs missing entry: {name}')
         lib_spec = specs[name]
         if not isinstance(lib_spec, PromptSpec):

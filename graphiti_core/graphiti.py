@@ -170,9 +170,9 @@ _FORK_HOOK_NAMES = (
     'edge_expiry_hook',
     'edge_invalidation_hook',
 )
-# Options that are not hooks but are held to the same rule: a set value (non-empty) is refused
-# by every entry point other than the serial `add_episode`; empty means "not set".
-_FORK_OPTION_NAMES = ('preserved_edge_attributes',)
+# Options that are not hooks but are held to the same rule: a truthy value is refused by every
+# entry point other than the serial `add_episode`; a falsy one (empty, False) means "not set".
+_FORK_OPTION_NAMES = ('preserved_edge_attributes', 'batch_edge_dedupe')
 
 
 def reject_fork_hooks(
@@ -329,13 +329,14 @@ def _preserved_edge_attribute_names(value: Iterable[str] | None) -> frozenset[st
 
 
 class Graphiti:
-    # Class defaults, so an object made by `Graphiti.__new__` has no hooks.
+    # Class defaults, so an object made by `Graphiti.__new__` has no hooks and the option off.
     identity_gate_hook: 'IdentityGateHook | None' = None
     candidate_filter_hook: 'CandidateFilterHook | None' = None
     node_pre_resolution_hook: 'NodePreResolutionHook | None' = None
     single_episode_extraction_hook: 'SingleEpisodeExtractionHook | None' = None
     edge_expiry_hook: 'EdgeExpiryHook | None' = None
     edge_invalidation_hook: 'EdgeInvalidationHook | None' = None
+    batch_edge_dedupe: bool = False
 
     # A property, so a later assignment is validated like the constructor argument; an object
     # that bypasses __init__ reads an empty set.
@@ -366,6 +367,7 @@ class Graphiti:
         edge_expiry_hook: 'EdgeExpiryHook | None' = None,
         edge_invalidation_hook: 'EdgeInvalidationHook | None' = None,
         preserved_edge_attributes: Iterable[str] | None = None,
+        batch_edge_dedupe: bool = False,
     ):
         """
         Initialize a Graphiti instance.
@@ -457,6 +459,12 @@ class Graphiti:
             set makes ``add_episode_bulk``, ``add_triplet`` and concurrent ingestion raise
             ``ValueError``. Core edge fields are rejected. Validated here, before any client
             is created.
+        batch_edge_dedupe : bool, optional
+            When True, serial ``add_episode`` batches the model decisions of several edges
+            of one episode into one call, adds a temporal prefilter and skips the search
+            for an exact match. Off by default: upstream behavior. Not a hook, but held to
+            the same rule: True makes ``add_episode_bulk``, ``add_triplet`` and concurrent
+            ingestion raise ``ValueError``. Validated here, before any client is created.
 
         Returns
         -------
@@ -470,6 +478,8 @@ class Graphiti:
         """
 
         # Validate first: a bad option must fail before any client or namespace is created.
+        if not isinstance(batch_edge_dedupe, bool):
+            raise TypeError('batch_edge_dedupe must be a bool')
         preserved_names = _preserved_edge_attribute_names(preserved_edge_attributes)
 
         self.driver = graph_driver
@@ -514,6 +524,7 @@ class Graphiti:
         self.edge_expiry_hook = edge_expiry_hook
         self.edge_invalidation_hook = edge_invalidation_hook
         self.preserved_edge_attributes = preserved_names
+        self.batch_edge_dedupe = batch_edge_dedupe
 
         # Initialize namespace API (graphiti.nodes.entity.save(), etc.)
         self.nodes = NodeNamespace(self.driver, self.embedder)
@@ -609,7 +620,7 @@ class Graphiti:
     def _reject_fork_hooks(
         self, operation: str, per_call_options: dict[str, Any] | None = None
     ) -> None:
-        """Raise `ValueError` when a node hook is set and `operation` would not run it.
+        """Raise `ValueError` when a fork hook or option is set and `operation` would not run it.
 
         Call it before any read, write or model call, so a refused call changes nothing.
         """
@@ -1198,6 +1209,9 @@ class Graphiti:
         edges = resolve_edge_pointers(extracted_edges, uuid_map)
 
         trace_kwargs: dict[str, Any] = {'trace': trace} if trace is not None else {}
+        batch_dedupe_kwargs: dict[str, Any] = (
+            {'batch_edge_dedupe': True} if self.batch_edge_dedupe else {}
+        )
         resolved_edges, invalidated_edges, new_edges = await resolve_extracted_edges(
             clients,
             edges,
@@ -1207,6 +1221,7 @@ class Graphiti:
             edge_type_map,
             custom_extraction_instructions=custom_extraction_instructions,
             **preserved_attributes_kwargs(self.preserved_edge_attributes),
+            **batch_dedupe_kwargs,
             **edge_expiry_kwargs(self.edge_expiry_hook),
             **edge_invalidation_kwargs(self.edge_invalidation_hook),
             **trace_kwargs,
