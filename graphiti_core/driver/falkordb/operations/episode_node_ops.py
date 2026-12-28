@@ -257,7 +257,7 @@ class FalkorEpisodeNodeOperations(EpisodeNodeOperations):
         group_ids: list[str],
     ) -> list[EpisodicNode]:
         if saga is not None and group_ids:
-            source_clause = 'AND e.source = $source' if source else ''
+            source_clause = ' AND e.source = $source' if source else ''
             query = (
                 """
                 MATCH (s:Saga {name: $saga_name, group_id: $group_id})-[:HAS_EPISODE]->(e:Episodic)
@@ -269,7 +269,7 @@ class FalkorEpisodeNodeOperations(EpisodeNodeOperations):
                 """
                 + EPISODIC_NODE_RETURN
                 + """
-                ORDER BY e.valid_at DESC
+                ORDER BY e.valid_at DESC, e.uuid ASC
                 LIMIT $num_episodes
                 """
             )
@@ -282,7 +282,7 @@ class FalkorEpisodeNodeOperations(EpisodeNodeOperations):
                 num_episodes=last_n,
             )
         else:
-            source_clause = 'AND e.source = $source' if source else ''
+            source_clause = ' AND e.source = $source' if source else ''
             group_clause = 'AND e.group_id IN $group_ids'
             query = (
                 """
@@ -296,7 +296,7 @@ class FalkorEpisodeNodeOperations(EpisodeNodeOperations):
                 """
                 + EPISODIC_NODE_RETURN
                 + """
-                ORDER BY e.valid_at DESC
+                ORDER BY e.valid_at DESC, e.uuid ASC
                 LIMIT $num_episodes
                 """
             )

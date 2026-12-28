@@ -170,7 +170,27 @@ class ResolutionTrace:
     ended_by_candidate: set[str] = field(default_factory=set)
     # The number of model calls that node resolution made for the trace.
     node_llm_calls: int = 0
+    # The uuids of the context (previous) episodes that the call used, in order.
+    context_episode_uuids: list[str] = field(default_factory=list)
+    # One entry for each lookup of endpoint nodes by uuid: (requested uuids, found uuids).
+    endpoint_lookups: list[tuple[list[str], list[str]]] = field(default_factory=list)
+    # One entry for each exact-name lookup: (names, group ids, found uuids in result order).
+    name_lookups: list[tuple[list[str], list[str], list[str]]] = field(default_factory=list)
     _edge_states: dict[int, _EdgeState] = field(default_factory=dict)
+
+    def record_context_episodes(self, episodes: list[EpisodicNode]) -> None:
+        """Record the context (previous) episodes that the call used. A subclass may override."""
+        self.context_episode_uuids = [episode.uuid for episode in episodes]
+
+    def record_endpoint_lookup(self, requested_uuids: list[str], found: list[EntityNode]) -> None:
+        """Record a lookup of endpoint nodes by uuid, with an empty result too."""
+        self.endpoint_lookups.append((list(requested_uuids), [node.uuid for node in found]))
+
+    def record_name_lookup(
+        self, names: list[str], group_ids: list[str], found: list[EntityNode]
+    ) -> None:
+        """Record an exact-name node lookup (`get_by_names`), with an empty result too."""
+        self.name_lookups.append((list(names), list(group_ids), [node.uuid for node in found]))
 
     def record_node_candidates(self, node_uuid: str, candidates: list[EntityNode]) -> None:
         seen = self.seen_node_candidates.setdefault(node_uuid, [])

@@ -266,7 +266,7 @@ class GraphMaintenanceOperations:
                     else EPISODIC_NODE_RETURN
                 )
                 + """
-                ORDER BY e.valid_at DESC, e.created_at DESC
+                ORDER BY e.valid_at DESC, e.created_at DESC, e.uuid ASC
                 LIMIT $num_episodes
                 """,
                 saga_name=saga,
@@ -305,7 +305,7 @@ class GraphMaintenanceOperations:
                 else EPISODIC_NODE_RETURN
             )
             + """
-            ORDER BY e.valid_at DESC, e.created_at DESC
+            ORDER BY e.valid_at DESC, e.created_at DESC, e.uuid ASC
             LIMIT $num_episodes
             """
         )

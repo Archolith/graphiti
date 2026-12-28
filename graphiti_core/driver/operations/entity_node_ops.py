@@ -132,7 +132,10 @@ class EntityNodeOperations(ABC):
             AND n.name IN $names
             RETURN
             """
-            + get_entity_node_return_query(provider),
+            + get_entity_node_return_query(provider)
+            + """
+            ORDER BY n.uuid ASC
+            """,
             **parameters,
         )
         return [get_entity_node_from_record(record) for record in records]
@@ -169,6 +172,7 @@ class EntityNodeOperations(ABC):
             """
             + get_entity_node_return_query(provider)
             + """
+            ORDER BY n.uuid ASC
             LIMIT $limit
             """
         )

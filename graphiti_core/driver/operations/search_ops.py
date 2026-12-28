@@ -101,7 +101,7 @@ class SearchOperations:
                                 """
                     + get_entity_node_return_query(driver.provider)
                     + """
-                ORDER BY i.score DESC
+                ORDER BY i.score DESC, n.uuid ASC
                 LIMIT $limit
                             """
                 )
@@ -121,7 +121,7 @@ class SearchOperations:
                 + filter_query
                 + """
             WITH n, score
-            ORDER BY score DESC
+            ORDER BY score DESC, n.uuid ASC
             LIMIT $limit
             RETURN
             """
@@ -201,7 +201,7 @@ class SearchOperations:
                                                                                                                                                                 """
                     + get_entity_node_return_query(driver.provider)
                     + """
-                    ORDER BY i.score DESC
+                    ORDER BY i.score DESC, n.uuid ASC
                     LIMIT $limit
                 """
                 )
@@ -231,7 +231,7 @@ class SearchOperations:
             """
                 + get_entity_node_return_query(driver.provider)
                 + """
-            ORDER BY score DESC
+            ORDER BY score DESC, n.uuid ASC
             LIMIT $limit
             """
             )
@@ -370,7 +370,7 @@ class SearchOperations:
                 """
                     + get_entity_edge_return_query(GraphProvider.NEPTUNE)
                     + """
-                ORDER BY score DESC LIMIT $limit
+                ORDER BY score DESC, e.uuid ASC LIMIT $limit
                 """
                 )
 
@@ -394,7 +394,7 @@ class SearchOperations:
             """
                 + get_entity_edge_return_query(driver.provider)
                 + """
-            ORDER BY score DESC
+            ORDER BY score DESC, e.uuid ASC
             LIMIT $limit
             """
             )
@@ -483,7 +483,7 @@ class SearchOperations:
                     r.valid_at AS valid_at,
                     r.invalid_at AS invalid_at,
                     properties(r) AS attributes
-                ORDER BY i.score DESC
+                ORDER BY i.score DESC, r.uuid ASC
                 LIMIT $limit
                     """
                 records, _, _ = await driver.execute_query(
@@ -510,7 +510,7 @@ class SearchOperations:
             """
                 + get_entity_edge_return_query(driver.provider)
                 + """
-            ORDER BY score DESC
+            ORDER BY score DESC, e.uuid ASC
             LIMIT $limit
             """
             )
@@ -645,7 +645,7 @@ class SearchOperations:
                     e.source_description AS source_description,
                     e.source AS source,
                     e.entity_edges AS entity_edges
-                ORDER BY i.score DESC
+                ORDER BY i.score DESC, e.uuid ASC
                 LIMIT $limit
                 """
                 )
@@ -672,7 +672,7 @@ class SearchOperations:
             """
                 + EPISODIC_NODE_RETURN
                 + """
-            ORDER BY score DESC
+            ORDER BY score DESC, e.uuid ASC
             LIMIT $limit
             """
             )
@@ -728,7 +728,7 @@ class SearchOperations:
                     comm.created_at AS created_at,
                     comm.summary AS summary,
                     [x IN split(comm.name_embedding, ",") | toFloat(x)]AS name_embedding
-                ORDER BY i.score DESC
+                ORDER BY i.score DESC, comm.uuid ASC
                 LIMIT $limit
                 """
                 )
@@ -754,7 +754,7 @@ class SearchOperations:
             """
                 + COMMUNITY_NODE_RETURN
                 + """
-            ORDER BY score DESC
+            ORDER BY score DESC, c.uuid ASC
             LIMIT $limit
             """
             )
@@ -822,7 +822,7 @@ class SearchOperations:
                         comm.created_at AS created_at,
                         comm.summary AS summary,
                         comm.name_embedding AS name_embedding
-                    ORDER BY i.score DESC
+                    ORDER BY i.score DESC, comm.uuid ASC
                     LIMIT $limit
                 """
                 records, _, _ = await driver.execute_query(
@@ -854,7 +854,7 @@ class SearchOperations:
             """
                 + COMMUNITY_NODE_RETURN
                 + """
-            ORDER BY score DESC
+            ORDER BY score DESC, c.uuid ASC
             LIMIT $limit
             """
             )

@@ -16,7 +16,7 @@ limitations under the License.
 
 import json
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from time import time
 from typing import TYPE_CHECKING, Any
@@ -77,6 +77,7 @@ from graphiti_core.nodes import (
     create_entity_node_embeddings,
 )
 from graphiti_core.prompts.summarize_sagas import SagaSummary
+from graphiti_core.publish_fence import PublishFence, publish_fence_kwargs
 from graphiti_core.saga_utils import _validate_saga_group
 from graphiti_core.search.search import search
 from graphiti_core.search.search_config import (
@@ -95,6 +96,7 @@ from graphiti_core.search.search_utils import (
     RELEVANT_SCHEMA_LIMIT,
     get_mentioned_nodes,
 )
+from graphiti_core.seeded_uuids import reseed_extraction, seeded_uuid
 from graphiti_core.telemetry import capture_event
 from graphiti_core.tracer import Tracer, create_tracer
 from graphiti_core.utils.bulk_utils import (
@@ -127,6 +129,7 @@ from graphiti_core.utils.maintenance.graph_data_operations import (
     retrieve_episodes,
 )
 from graphiti_core.utils.maintenance.node_operations import (
+    PromptAttributes,
     _extract_entity_summaries_batch,
     extract_attributes_from_nodes,
     extract_attributes_only_from_nodes,
@@ -172,14 +175,19 @@ _FORK_HOOK_NAMES = (
 _FORK_OPTION_NAMES = ('preserved_edge_attributes',)
 
 
-def reject_fork_hooks(graphiti: Any, operation: str) -> None:
+def reject_fork_hooks(
+    graphiti: Any, operation: str, per_call_options: dict[str, Any] | None = None
+) -> None:
     """Raise `ValueError` naming `operation` and the hooks or options set on `graphiti`.
 
     A free function so the scheduler can call it on any object; objects without the
-    attributes (test doubles) have nothing set.
+    attributes (test doubles) have nothing set. `per_call_options` are the per-call
+    parameters of `add_episode` that only the serial path runs; a value of None means unset.
+    Every hook and option that is set is named.
     """
     set_names = [name for name in _FORK_HOOK_NAMES if getattr(graphiti, name, None) is not None]
     set_names += [name for name in _FORK_OPTION_NAMES if getattr(graphiti, name, None)]
+    set_names += [name for name, value in (per_call_options or {}).items() if value is not None]
     if set_names:
         raise ValueError(
             f'{operation} does not support {", ".join(set_names)}; '
@@ -598,12 +606,14 @@ class Graphiti:
             await concurrent_ingestion.state_store.close()
         await self.driver.close()
 
-    def _reject_fork_hooks(self, operation: str) -> None:
+    def _reject_fork_hooks(
+        self, operation: str, per_call_options: dict[str, Any] | None = None
+    ) -> None:
         """Raise `ValueError` when a node hook is set and `operation` would not run it.
 
         Call it before any read, write or model call, so a refused call changes nothing.
         """
-        reject_fork_hooks(self, operation)
+        reject_fork_hooks(self, operation, per_call_options)
 
     def _node_hook_kwargs(self, edges: list[EntityEdge] | None = None) -> dict[str, Any]:
         """The set node hooks as keywords for `resolve_extracted_nodes` (none when unset).
@@ -1057,6 +1067,7 @@ class Graphiti:
         *,
         clients: GraphitiClients,
         trace: 'ResolutionTrace | None' = None,
+        prompt_attributes: PromptAttributes = 'all',
     ) -> None:
         """Fold endpoints materialized by ``extract_edges`` into the resolved node set.
 
@@ -1083,6 +1094,8 @@ class Graphiti:
             return
 
         trace_kwargs: dict[str, Any] = {'trace': trace} if trace is not None else {}
+        if prompt_attributes != 'all':
+            trace_kwargs['prompt_attributes'] = prompt_attributes
         resolved_nodes, materialized_uuid_map, _ = await resolve_extracted_nodes(
             clients,
             unresolved,
@@ -1119,6 +1132,8 @@ class Graphiti:
         clients: GraphitiClients,
         trace: 'ResolutionTrace | None' = None,
         precomputed_edges: list[EntityEdge] | None = None,
+        uuid_seed: str | None = None,
+        prompt_attributes: PromptAttributes = 'all',
     ) -> tuple[list[EntityEdge], list[EntityEdge], list[EntityEdge]]:
         """Extract edges from episode(s) and resolve against existing graph.
 
@@ -1138,6 +1153,9 @@ class Graphiti:
         episodes = episode if isinstance(episode, list) else [episode]
         primary_episode = episodes[0]
 
+        policy_kwargs: dict[str, Any] = (
+            {'prompt_attributes': prompt_attributes} if prompt_attributes != 'all' else {}
+        )
         materialized_nodes: list[EntityNode] = []
         if precomputed_edges is not None:
             extracted_edges = precomputed_edges
@@ -1153,6 +1171,12 @@ class Graphiti:
                 strict_edge_types,
                 custom_extraction_instructions,
             )
+            if uuid_seed is not None:
+                # The edges and the endpoints of the separate route get seeded uuids in list
+                # order, before any resolution sees them.
+                reseed_extraction(
+                    uuid_seed, materialized_nodes, extracted_edges, node_kind='endpoint'
+                )
 
         # Merge only nodes that extract_edges newly materialized — never the full
         # pre-resolution extracted_nodes list, which also contains deduped duplicates
@@ -1168,6 +1192,7 @@ class Graphiti:
                 identity_properties=identity_properties,
                 clients=clients,
                 trace=trace,
+                **policy_kwargs,
             )
 
         edges = resolve_edge_pointers(extracted_edges, uuid_map)
@@ -1201,6 +1226,9 @@ class Graphiti:
         node_episode_index_map: dict[str, list[int]] | None = None,
         *,
         clients: GraphitiClients,
+        uuid_seed: str | None = None,
+        publish_fence: PublishFence | None = None,
+        previous_episode_uuids: Sequence[str] | None = None,
     ) -> tuple[list[EpisodicEdge], EpisodicNode]:
         """Process and save episode data to the graph.
 
@@ -1231,12 +1259,21 @@ class Graphiti:
             Optional request-scoped clients bundle. Defaults to ``self.clients``.
             Callers pass a per-request bundle so concurrent calls for different
             group_ids target the correct database (issue #1676).
+        uuid_seed : str | None
+            Optional. Gives the episodic edges seeded uuids (kind ``episodic_edge``).
+        publish_fence : PublishFence | None
+            Optional. Runs inside the write transaction (see ``graphiti_core.publish_fence``).
+        previous_episode_uuids : Sequence[str] | None
+            The context episodes that were retrieved; reported to ``publish_fence``.
         """
         driver = clients.driver
         episodes = episode if isinstance(episode, list) else [episode]
         episode_uuids = [ep.uuid for ep in episodes]
 
         episodic_edges = build_episodic_edges(nodes, episode_uuids, now, node_episode_index_map)
+        if uuid_seed is not None:
+            for index, episodic_edge in enumerate(episodic_edges):
+                episodic_edge.uuid = seeded_uuid(uuid_seed, 'episodic_edge', index)
         for ep in episodes:
             ep.entity_edges = [edge.uuid for edge in entity_edges]
             if not self.store_raw_episode_content:
@@ -1249,6 +1286,7 @@ class Graphiti:
             nodes,
             entity_edges,
             clients.embedder,
+            **publish_fence_kwargs(publish_fence, episodes[0].uuid, previous_episode_uuids),
         )
 
         primary_episode = episodes[0]
@@ -1675,6 +1713,12 @@ class Graphiti:
         identity_properties: dict[str, list[str]] | None = None,
         *,
         group_id: str,
+        new_episode_uuid: str | None = None,
+        publish_fence: PublishFence | None = None,
+        resolution_trace: 'ResolutionTrace | None' = None,
+        uuid_seed: str | None = None,
+        uuid_seed_preserve: Collection[str] | None = None,
+        prompt_attributes: PromptAttributes = 'all',
     ) -> AddEpisodeResults:
         """
         Process an episode and update the graph.
@@ -1727,6 +1771,28 @@ class Graphiti:
         identity_properties : dict[str, list[str]] | None
             Optional. Map entity type names to attribute names that identify entities.
             Graphiti extracts these attributes before node resolution.
+        new_episode_uuid : str | None
+            Optional. The uuid of the new episode. Mutually exclusive with ``uuid`` (ValueError).
+        publish_fence : PublishFence | None
+            Optional. Hooks that run inside the write transaction, around the graph writes (see
+            ``graphiti_core.publish_fence``). Raising rolls the whole episode back on Neo4j; on
+            FalkorDB there is no rollback (see the fence docstring). Cannot be combined with
+            ``saga``, which is written outside the transaction (ValueError).
+        resolution_trace : ResolutionTrace | None
+            Optional. Records the context episodes, the lookups and the candidates that node and
+            edge resolution saw (see ``graphiti_core.ingestion.change_set``).
+        uuid_seed : str | None
+            Optional. Gives the extracted nodes, edges, materialized endpoints and episodic edges
+            uuids that depend only on the seed and the extraction order, so a repeated run with
+            the same seed and the same extraction has the same uuids.
+        uuid_seed_preserve : Collection[str] | None
+            Optional, only with ``uuid_seed`` (ValueError otherwise). An extracted node whose uuid
+            is in this set keeps it instead of getting a seeded uuid; its position is still
+            counted, so the other seeded uuids do not move.
+        prompt_attributes : 'all' | 'declared'
+            Which stored node attributes prompts show. ``'declared'`` shows only the attributes
+            that the entity type of the node declares (none for an untyped node). It never
+            changes what is stored. Any other value raises ValueError.
 
         Returns
         -------
@@ -1750,6 +1816,19 @@ class Graphiti:
                 background_tasks.add_task(graphiti.add_episode, **episode_data.model_dump())
                 return {"message": "Episode processing started"}
         """
+        # Refuse bad option combinations before any read or model call.
+        if uuid is not None and new_episode_uuid is not None:
+            raise ValueError('uuid and new_episode_uuid are mutually exclusive')
+        if publish_fence is not None and saga is not None:
+            raise ValueError(
+                'publish_fence cannot be combined with saga: the saga is written outside '
+                'the fenced transaction'
+            )
+        if prompt_attributes not in ('all', 'declared'):
+            raise ValueError("prompt_attributes must be 'all' or 'declared'")
+        if uuid_seed_preserve is not None and uuid_seed is None:
+            raise ValueError('uuid_seed_preserve needs uuid_seed')
+
         start = time()
         now = utc_now()
 
@@ -1761,7 +1840,17 @@ class Graphiti:
         group_id, driver, clients = self._resolve_request_scope(group_id)
 
         if self._concurrent_ingestion_enabled(group_id):
-            self._reject_fork_hooks('add_episode with concurrent ingestion')
+            self._reject_fork_hooks(
+                'add_episode with concurrent ingestion',
+                {
+                    'new_episode_uuid': new_episode_uuid,
+                    'publish_fence': publish_fence,
+                    'resolution_trace': resolution_trace,
+                    'uuid_seed': uuid_seed,
+                    'uuid_seed_preserve': uuid_seed_preserve,
+                    'prompt_attributes': None if prompt_attributes == 'all' else prompt_attributes,
+                },
+            )
 
         await _validate_saga_scope(saga, group_id, driver)
         if saga is not None and saga_previous_episode_uuid is not None:
@@ -1809,6 +1898,11 @@ class Graphiti:
                         driver, previous_episode_uuids, group_id=group_id, require_all=True
                     )
                 )
+                # The context episodes that were retrieved (the parameter above is only the
+                # caller's request); the publish fence gets these.
+                fence_previous_episode_uuids = [ep.uuid for ep in previous_episodes]
+                if resolution_trace is not None:
+                    resolution_trace.record_context_episodes(previous_episodes)
 
                 # Get or create episode
                 episode = (
@@ -1825,6 +1919,8 @@ class Graphiti:
                         valid_at=reference_time,
                     )
                 )
+                if uuid is None and new_episode_uuid is not None:
+                    episode.uuid = new_episode_uuid
 
                 edge_type_map_default = default_edge_type_map(edge_types)
 
@@ -1844,6 +1940,35 @@ class Graphiti:
                     custom_extraction_instructions,
                     clients,
                 )
+                if uuid_seed is not None:
+                    # Seeded uuids follow the extraction order, not the order of task
+                    # completion. This is before any identity pass and any resolution, so
+                    # prompts, the trace and the stored records all see the seeded uuids.
+                    reseed_extraction(
+                        uuid_seed,
+                        extracted_nodes,
+                        precomputed_edges,
+                        node_episode_index_map,
+                        preserve=uuid_seed_preserve or (),
+                    )
+
+                # The seam keywords are passed only when set, so the default call is upstream's.
+                trace_kwargs: dict[str, Any] = (
+                    {'trace': resolution_trace} if resolution_trace is not None else {}
+                )
+                policy_kwargs: dict[str, Any] = (
+                    {'prompt_attributes': prompt_attributes} if prompt_attributes != 'all' else {}
+                )
+
+                seed_kwargs: dict[str, Any] = {} if uuid_seed is None else {'uuid_seed': uuid_seed}
+                fence_kwargs: dict[str, Any] = (
+                    {}
+                    if publish_fence is None
+                    else {
+                        'publish_fence': publish_fence,
+                        'previous_episode_uuids': fence_previous_episode_uuids,
+                    }
+                )
 
                 if identity_properties:
                     identity_nodes = [
@@ -1862,6 +1987,7 @@ class Graphiti:
                         previous_episodes,
                         entity_types,
                         validate_shape=False,
+                        **policy_kwargs,
                     )
 
                 nodes, uuid_map, _ = await resolve_extracted_nodes(
@@ -1872,6 +1998,8 @@ class Graphiti:
                     entity_types,
                     identity_properties=identity_properties,
                     **self._node_hook_kwargs(precomputed_edges),
+                    **trace_kwargs,
+                    **policy_kwargs,
                 )
 
                 # Extract and resolve edges before node attribute extraction
@@ -1893,6 +2021,9 @@ class Graphiti:
                     identity_properties=identity_properties,
                     clients=clients,
                     precomputed_edges=precomputed_edges,
+                    **trace_kwargs,
+                    **policy_kwargs,
+                    **seed_kwargs,
                 )
 
                 entity_edges = resolved_edges + invalidated_edges
@@ -1906,6 +2037,7 @@ class Graphiti:
                     previous_episodes,
                     entity_types,
                     edges=new_edges,
+                    **policy_kwargs,
                 )
 
                 # Process and save episode data (including saga association if provided)
@@ -1919,6 +2051,8 @@ class Graphiti:
                     saga_previous_episode_uuid,
                     node_episode_index_map,
                     clients=clients,
+                    **seed_kwargs,
+                    **fence_kwargs,
                 )
 
                 end = time()

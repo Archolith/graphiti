@@ -16,6 +16,7 @@ limitations under the License.
 
 import logging
 import typing
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -38,6 +39,7 @@ from graphiti_core.embedder import EmbedderClient
 from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.helpers import graph_safe_attribute_values, normalize_l2, semaphore_gather
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
+from graphiti_core.publish_fence import PublishFence, publish_fence_kwargs
 from graphiti_core.utils.maintenance.dedup_helpers import (
     DedupResolutionState,
     _resolve_with_similarity,
@@ -133,11 +135,15 @@ async def add_nodes_and_edges_bulk(
     entity_edges: list[EntityEdge],
     embedder: EmbedderClient,
     write_timeout: float | None = None,
+    publish_fence: PublishFence | None = None,
+    fence_episode_uuid: str | None = None,
+    previous_episode_uuids: Sequence[str] | None = None,
 ):
     """Write the records in one session.
 
     `write_timeout` is a time limit in seconds for the write. With the default `None`,
-    the write has no time limit.
+    the write has no time limit. `publish_fence` runs inside the same session (see
+    `graphiti_core.publish_fence`); without it the call is the one of upstream.
     """
     await driver.execute_write(
         add_nodes_and_edges_bulk_tx,
@@ -148,6 +154,7 @@ async def add_nodes_and_edges_bulk(
         embedder,
         timeout=write_timeout,
         driver=driver,
+        **publish_fence_kwargs(publish_fence, fence_episode_uuid, previous_episode_uuids),
     )
 
 
@@ -219,6 +226,9 @@ async def add_nodes_and_edges_bulk_tx(
     entity_edges: list[EntityEdge],
     embedder: EmbedderClient,
     driver: GraphDriver,
+    publish_fence: PublishFence | None = None,
+    fence_episode_uuid: str | None = None,
+    previous_episode_uuids: Sequence[str] | None = None,
 ):
     episodes = [dict(episode) for episode in episodic_nodes]
     for episode in episodes:
@@ -232,26 +242,48 @@ async def add_nodes_and_edges_bulk_tx(
     nodes = [await _entity_node_record(node, embedder) for node in entity_nodes]
     edges = [await _entity_edge_record(edge, embedder) for edge in entity_edges]
 
+    # The function may run again after a transient error: nothing is kept between tries.
+    fence_uuid = fence_episode_uuid
+    if publish_fence is not None:
+        if fence_uuid is None and episodic_nodes:
+            fence_uuid = episodic_nodes[0].uuid
+        if fence_uuid is None:
+            raise ValueError('publish_fence requires an episode uuid')
+        # All embeddings are made; no save has run.
+        await publish_fence.before_write(
+            tx,
+            episode_uuid=fence_uuid,
+            previous_episode_uuids=list(previous_episode_uuids or []),
+        )
+
     if driver.provider not in EXPIRY_PROVIDERS:
         # Relate and third-party graph_ops overrides do not know loaded_edge_uuids.
         await driver.graph_ops.add_nodes_and_edges_bulk(
             driver, tx, episodes, episodic_edges, nodes, edges
         )
-        return
+    else:
+        records = await driver.graph_ops.add_nodes_and_edges_bulk(
+            driver,
+            tx,
+            episodes,
+            episodic_edges,
+            nodes,
+            edges,
+            loaded_edge_uuids={edge.uuid for edge in entity_edges if edge._loaded_from_store},
+        )
+        # None: the provider returned no records, so nothing says an edge was skipped.
+        if records is not None:
+            report_deleted_edges_not_saved(entity_edges, records)
+            apply_saved_expiry(entity_edges, records)
 
-    records = await driver.graph_ops.add_nodes_and_edges_bulk(
-        driver,
-        tx,
-        episodes,
-        episodic_edges,
-        nodes,
-        edges,
-        loaded_edge_uuids={edge.uuid for edge in entity_edges if edge._loaded_from_store},
-    )
-    # None: the provider returned no records, so nothing says an edge was skipped.
-    if records is not None:
-        report_deleted_edges_not_saved(entity_edges, records)
-        apply_saved_expiry(entity_edges, records)
+    if publish_fence is not None and fence_uuid is not None:
+        await publish_fence.after_write(
+            tx,
+            episode_uuid=fence_uuid,
+            entity_node_uuids=[node.uuid for node in entity_nodes],
+            entity_edge_uuids=[edge.uuid for edge in entity_edges],
+            previous_episode_uuids=list(previous_episode_uuids or []),
+        )
 
 
 async def extract_nodes_and_edges_bulk(
