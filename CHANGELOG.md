@@ -5,6 +5,46 @@ This file covers the Archolith maintenance fork published as
 The package still imports as `graphiti_core`. For the upstream project's release
 history, see [getzep/graphiti](https://github.com/getzep/graphiti/releases).
 
+## 1.0.1.post1 — unreleased
+
+### Changed
+
+The fork is rebuilt on upstream Graphiti 1.0.1. For what changed in 1.0 itself (required group ids, removed drivers
+and methods, new search API) read upstream's
+`MIGRATION.md` (in the repository root). Label: `provider compatibility`.
+
+What the fork keeps, each ported with its tests and each off or inert unless you use it, unless noted:
+
+- `''` is a valid group id; only `None` is refused. Search, deletes and FalkorDB routing treat `''` as its own group.
+- Tolerance for malformed model replies and stored entity records; cut-off replies raise `OutputTruncatedError` and an
+  over-size request raises `GraphitiRequestTooLargeError` (`OpenAIGenericClient` only, with an optional `RequestGuard`).
+- Stable prompts: no embeddings or merge lineage in prompt JSON, sorted attributes and labels, static text in the system
+  message, `uuid ASC` tie order in search and lookups.
+- Hooks on `Graphiti`: `identity_gate_hook`, `candidate_filter_hook`, `node_pre_resolution_hook`,
+  `single_episode_extraction_hook`, `edge_expiry_hook`, `edge_invalidation_hook`; the option `preserved_edge_attributes`.
+- `add_episode(new_episode_uuid, publish_fence, resolution_trace, uuid_seed, uuid_seed_preserve, prompt_attributes)`.
+- Edge saves on Neo4j and FalkorDB never make an expired edge live again, never recreate a deleted edge, and keep the
+  earliest expiry. Copies of one edge are reconciled before saving.
+
+What changed from 0.32.1.post7:
+
+- Batched edge deduplication is opt-in: `Graphiti(batch_edge_dedupe=True)`. It was on before.
+- With no `single_episode_extraction_hook`, `add_episode` uses 1.0.1's separate extraction (nodes, then edges). It no longer
+  extracts both in one call by default. A hook can choose the combined route.
+- Fork hooks and options are refused with `ValueError` in `add_episode_bulk`, `add_triplet` and concurrent ingestion.
+  They run in serial `add_episode` only.
+- A group id of `None` is refused (`GroupIdValidationError`); `''` is accepted.
+- `OpenAIGenericClient(..., prompt_caching=False)` is new. 1.0.1 sends `prompt_cache_options` for `gpt-6*`, which turns off
+  prefix caching; pass `prompt_caching=True` to keep the saving from the static-first prompts.
+- The entity-record group-id resolver (`set_entity_record_group_id_resolver`) now takes one argument, the record mapping.
+  A record with a null group id and no resolver raises, as in upstream.
+- FalkorDB needs engine 6.x (`falkordblite` 1.0.0 or a 6.x server). The range-comparison patch of 0.32.1.post7 is gone
+  because 6.x does not have the fault. The `falkordblite` extra does not enforce a version, so check what you install.
+- Python 3.11 or newer.
+
+Dropped: structured summaries (`summarize_context` is gone upstream), the `toString()` range patch, the fulltext ranking
+replay seam, and the `add_triplet`-only own-copy rules.
+
 ## 0.32.1.post7 — 2026-12-27
 
 [Source tag](https://github.com/Archolith/graphiti/tree/v0.32.1.post7) ·
