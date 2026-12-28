@@ -43,6 +43,12 @@ from graphiti_core.edges import (
 )
 from graphiti_core.embedder import EmbedderClient, OpenAIEmbedder
 from graphiti_core.errors import EdgeNotFoundError, GroupIdValidationError, NodeNotFoundError
+from graphiti_core.extraction_routing import (
+    ExtractionRoute,
+    SingleEpisodeExtractionContext,
+    SingleEpisodeExtractionResult,
+    default_extraction_route,
+)
 from graphiti_core.graphiti_types import (
     GraphitiClients,
     generate_prompt_response,
@@ -99,6 +105,7 @@ from graphiti_core.utils.bulk_utils import (
     retrieve_previous_episodes_bulk,
 )
 from graphiti_core.utils.datetime_utils import ensure_utc, utc_now
+from graphiti_core.utils.maintenance.combined_extraction import extract_nodes_and_edges
 from graphiti_core.utils.maintenance.community_operations import (
     build_communities,
     remove_communities,
@@ -137,6 +144,7 @@ from graphiti_core.utils.text_utils import (
 
 if TYPE_CHECKING:
     from graphiti_core.candidate_filter import CandidateFilterHook
+    from graphiti_core.extraction_routing import SingleEpisodeExtractionHook
     from graphiti_core.identity_gate import IdentityGateHook
     from graphiti_core.ingestion.change_set import ResolutionTrace
     from graphiti_core.ingestion.config import ConcurrentIngestionConfig
@@ -145,9 +153,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The node-resolution hooks. They run only in the serial `add_episode`; every other entry
-# point refuses them (`Graphiti._reject_fork_hooks`). Later hooks join this one list.
-_FORK_HOOK_NAMES = ('identity_gate_hook', 'candidate_filter_hook', 'node_pre_resolution_hook')
+# The hooks. They run only in the serial `add_episode`; every other entry point refuses them
+# (`Graphiti._reject_fork_hooks`). Later hooks join this one list.
+_FORK_HOOK_NAMES = (
+    'identity_gate_hook',
+    'candidate_filter_hook',
+    'node_pre_resolution_hook',
+    'single_episode_extraction_hook',
+)
 # Options that are not hooks but are held to the same rule: a set value (non-empty) is refused
 # by every entry point other than the serial `add_episode`; empty means "not set".
 _FORK_OPTION_NAMES = ('preserved_edge_attributes',)
@@ -306,6 +319,7 @@ class Graphiti:
     identity_gate_hook: 'IdentityGateHook | None' = None
     candidate_filter_hook: 'CandidateFilterHook | None' = None
     node_pre_resolution_hook: 'NodePreResolutionHook | None' = None
+    single_episode_extraction_hook: 'SingleEpisodeExtractionHook | None' = None
 
     # A property, so a later assignment is validated like the constructor argument; an object
     # that bypasses __init__ reads an empty set.
@@ -332,6 +346,7 @@ class Graphiti:
         identity_gate_hook: 'IdentityGateHook | None' = None,
         candidate_filter_hook: 'CandidateFilterHook | None' = None,
         node_pre_resolution_hook: 'NodePreResolutionHook | None' = None,
+        single_episode_extraction_hook: 'SingleEpisodeExtractionHook | None' = None,
         preserved_edge_attributes: Iterable[str] | None = None,
     ):
         """
@@ -403,8 +418,11 @@ class Graphiti:
         node_pre_resolution_hook : NodePreResolutionHook | None, optional
             Resolves an extracted node before any candidate search
             (see ``graphiti_core.node_pre_resolution``).
+        single_episode_extraction_hook : SingleEpisodeExtractionHook | None, optional
+            Picks the extraction route of a serial ``add_episode`` or supplies the extraction
+            (see ``graphiti_core.extraction_routing``). Unset: two calls, as upstream.
 
-            The three hooks run only in serial ``add_episode``. ``add_episode_bulk``,
+            The four hooks run only in serial ``add_episode``. ``add_episode_bulk``,
             ``add_triplet`` and concurrent ingestion raise ``ValueError`` when one is set.
         preserved_edge_attributes : Iterable[str] | None, optional
             Names of edge properties a caller stores outside Graphiti. When serial
@@ -467,6 +485,7 @@ class Graphiti:
         self.identity_gate_hook = identity_gate_hook
         self.candidate_filter_hook = candidate_filter_hook
         self.node_pre_resolution_hook = node_pre_resolution_hook
+        self.single_episode_extraction_hook = single_episode_extraction_hook
         self.preserved_edge_attributes = preserved_names
 
         # Initialize namespace API (graphiti.nodes.entity.save(), etc.)
@@ -567,15 +586,24 @@ class Graphiti:
         """
         reject_fork_hooks(self, operation)
 
-    def _node_hook_kwargs(self) -> dict[str, Any]:
-        """The set node hooks as keywords for `resolve_extracted_nodes` (none when unset)."""
+    def _node_hook_kwargs(self, edges: list[EntityEdge] | None = None) -> dict[str, Any]:
+        """The set node hooks as keywords for `resolve_extracted_nodes` (none when unset).
+
+        `edges` are the edges already extracted for the episode (combined route or extraction
+        hook); they go to the two hooks that take edge evidence. `None` (separate route)
+        adds nothing.
+        """
         kwargs: dict[str, Any] = {}
         if self.identity_gate_hook is not None:
             kwargs['identity_gate_hook'] = self.identity_gate_hook
+            if edges is not None:
+                kwargs['identity_gate_edges'] = edges
         if self.candidate_filter_hook is not None:
             kwargs['candidate_filter_hook'] = self.candidate_filter_hook
         if self.node_pre_resolution_hook is not None:
             kwargs['node_pre_resolution_hook'] = self.node_pre_resolution_hook
+            if edges is not None:
+                kwargs['node_pre_resolution_edges'] = edges
         return kwargs
 
     def _concurrent_ingestion_enabled(self, group_id: str) -> bool:
@@ -848,6 +876,93 @@ class Graphiti:
         """
         await self.driver.build_indices_and_constraints(delete_existing)
 
+    async def _extract_single_episode(
+        self,
+        episode: EpisodicNode,
+        previous_episodes: list[EpisodicNode],
+        entity_types: dict[str, type[BaseModel]] | None,
+        excluded_entity_types: list[str] | None,
+        edge_type_map: dict[tuple[str, str], list[str]],
+        edge_types: dict[str, type[BaseModel]] | None,
+        custom_extraction_instructions: str | None,
+        clients: GraphitiClients,
+    ) -> tuple[
+        list[EntityNode], list[EntityEdge] | None, dict[str, list[int]], ExtractionRoute | None
+    ]:
+        """Extract the nodes (and maybe the edges) of one episode for the serial `add_episode`.
+
+        Without `single_episode_extraction_hook` this is upstream: `extract_nodes`, and the
+        edges are extracted later. With the hook, its answer picks the route (`None` means
+        `default_extraction_route`) or is the complete extraction. `classify_entity_subtypes`
+        runs after both built-in routes, not on a hook result.
+
+        Returns (nodes, edges or None, node-to-episode index map, route or None). Edges that
+        are not None are already extracted (`[]` too); `extract_edges` must not run. The route
+        is None when the hook supplied the extraction.
+        """
+        hook = self.single_episode_extraction_hook
+        route = ExtractionRoute.SEPARATE
+        if hook is not None:
+            answer = await hook.extract_single_episode(
+                SingleEpisodeExtractionContext(
+                    clients=clients,
+                    episode=episode,
+                    previous_episodes=previous_episodes,
+                    entity_types=entity_types,
+                    excluded_entity_types=excluded_entity_types,
+                    edge_type_map=edge_type_map,
+                    edge_types=edge_types,
+                    custom_extraction_instructions=custom_extraction_instructions,
+                )
+            )
+            if isinstance(answer, SingleEpisodeExtractionResult):
+                return answer.nodes, answer.edges, answer.node_episode_index_map, None
+            if answer is None:
+                route = default_extraction_route(edge_types)
+            elif isinstance(answer, ExtractionRoute):
+                route = answer
+            else:
+                raise TypeError(
+                    'single_episode_extraction_hook must return None, ExtractionRoute, '
+                    f'or SingleEpisodeExtractionResult, got {type(answer).__name__}'
+                )
+
+        extracted_edges: list[EntityEdge] | None = None
+        if route is ExtractionRoute.COMBINED:
+            (
+                extracted_nodes,
+                extracted_edges,
+                node_episode_index_map,
+            ) = await extract_nodes_and_edges(
+                clients,
+                episode,
+                previous_episodes,
+                entity_types=entity_types,
+                excluded_entity_types=excluded_entity_types,
+                edge_type_map=edge_type_map,
+                edge_types=edge_types,
+                custom_extraction_instructions=custom_extraction_instructions,
+            )
+        else:
+            extracted_nodes, node_episode_index_map = await extract_nodes(
+                clients,
+                episode,
+                previous_episodes,
+                entity_types,
+                excluded_entity_types,
+                custom_extraction_instructions,
+            )
+        await classify_entity_subtypes(
+            clients,
+            extracted_nodes,
+            [episode],
+            node_episode_index_map,
+            entity_types,
+            custom_extraction_instructions,
+            excluded_entity_types=excluded_entity_types,
+        )
+        return extracted_nodes, extracted_edges, node_episode_index_map, route
+
     async def _extract_and_resolve_nodes(
         self,
         episode: EpisodicNode | list[EpisodicNode],
@@ -984,8 +1099,14 @@ class Graphiti:
         *,
         clients: GraphitiClients,
         trace: 'ResolutionTrace | None' = None,
+        precomputed_edges: list[EntityEdge] | None = None,
     ) -> tuple[list[EntityEdge], list[EntityEdge], list[EntityEdge]]:
         """Extract edges from episode(s) and resolve against existing graph.
+
+        `precomputed_edges` are edges already extracted for the episode (combined route or
+        extraction hook). When it is not None, `[]` included, `extract_edges` is skipped and
+        they go to resolution. Their endpoints are the extracted nodes, so no endpoint is
+        materialized.
 
         Returns
         -------
@@ -998,17 +1119,21 @@ class Graphiti:
         episodes = episode if isinstance(episode, list) else [episode]
         primary_episode = episodes[0]
 
-        extracted_edges, materialized_nodes = await extract_edges(
-            clients,
-            episode,
-            extracted_nodes,
-            previous_episodes,
-            edge_type_map,
-            group_id,
-            edge_types,
-            strict_edge_types,
-            custom_extraction_instructions,
-        )
+        materialized_nodes: list[EntityNode] = []
+        if precomputed_edges is not None:
+            extracted_edges = precomputed_edges
+        else:
+            extracted_edges, materialized_nodes = await extract_edges(
+                clients,
+                episode,
+                extracted_nodes,
+                previous_episodes,
+                edge_type_map,
+                group_id,
+                edge_types,
+                strict_edge_types,
+                custom_extraction_instructions,
+            )
 
         # Merge only nodes that extract_edges newly materialized — never the full
         # pre-resolution extracted_nodes list, which also contains deduped duplicates
@@ -1682,23 +1807,21 @@ class Graphiti:
 
                 edge_type_map_default = default_edge_type_map(edge_types)
 
-                # Extract and resolve nodes
-                extracted_nodes, node_episode_index_map = await extract_nodes(
-                    clients,
+                # Extract the nodes, and the edges too on the combined and hook routes
+                (
+                    extracted_nodes,
+                    precomputed_edges,
+                    node_episode_index_map,
+                    extraction_route,
+                ) = await self._extract_single_episode(
                     episode,
                     previous_episodes,
                     entity_types,
                     excluded_entity_types,
+                    edge_type_map or edge_type_map_default,
+                    edge_types,
                     custom_extraction_instructions,
-                )
-                await classify_entity_subtypes(
                     clients,
-                    extracted_nodes,
-                    [episode],
-                    node_episode_index_map,
-                    entity_types,
-                    custom_extraction_instructions,
-                    excluded_entity_types=excluded_entity_types,
                 )
 
                 if identity_properties:
@@ -1727,7 +1850,7 @@ class Graphiti:
                     previous_episodes,
                     entity_types,
                     identity_properties=identity_properties,
-                    **self._node_hook_kwargs(),
+                    **self._node_hook_kwargs(precomputed_edges),
                 )
 
                 # Extract and resolve edges before node attribute extraction
@@ -1748,6 +1871,7 @@ class Graphiti:
                     entity_types=entity_types,
                     identity_properties=identity_properties,
                     clients=clients,
+                    precomputed_edges=precomputed_edges,
                 )
 
                 entity_edges = resolved_edges + invalidated_edges
@@ -1785,6 +1909,9 @@ class Graphiti:
                         'episode.source': source.value,
                         'episode.reference_time': reference_time.isoformat(),
                         'group_id': group_id,
+                        'extraction.route': (
+                            extraction_route.value if extraction_route is not None else 'hook'
+                        ),
                         'node.count': len(hydrated_nodes),
                         'edge.count': len(entity_edges),
                         'edge.invalidated_count': len(invalidated_edges),

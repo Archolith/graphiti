@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-# Tests for the refusal of the node hooks by the entry points that do not run them.
+# Tests for the refusal of the hooks by the entry points that do not run them.
 
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock
@@ -36,7 +36,12 @@ from tests.llm_runtime_helpers import make_llm_runtime
 GROUP = 'fork_guard_group'
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 ROUTED = object()
-HOOKS = ('identity_gate_hook', 'candidate_filter_hook', 'node_pre_resolution_hook')
+HOOKS = (
+    'identity_gate_hook',
+    'candidate_filter_hook',
+    'node_pre_resolution_hook',
+    'single_episode_extraction_hook',
+)
 # `preserved_edge_attributes` is an option, not a hook, and is refused by the same rule when
 # it names at least one property; an empty set means "not set".
 _INSTANCE_HOOKS = {name: object() for name in HOOKS} | {

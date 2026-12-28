@@ -31,15 +31,19 @@ from unittest.mock import Mock
 
 import pytest
 
+import graphiti_core.graphiti as graphiti_module
 from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.driver.driver import GraphDriver, GraphProvider
 from graphiti_core.driver.neptune_driver import NeptuneDriver
 from graphiti_core.embedder.client import EmbedderClient
 from graphiti_core.errors import GroupIdValidationError
+from graphiti_core.extraction_routing import ExtractionRoute
 from graphiti_core.graphiti import Graphiti
 from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.llm_client import LLMClient
+from graphiti_core.nodes import EpisodeType, EpisodicNode
 from graphiti_core.tracer import Tracer
+from graphiti_core.utils.datetime_utils import utc_now
 from tests.graphiti_test_helpers import make_bare_graphiti
 from tests.llm_runtime_helpers import make_llm_runtime
 
@@ -245,3 +249,53 @@ async def test_concurrent_group_ids_keep_independent_drivers():
     # Shared driver still points at the original default database.
     assert graphiti.driver._database == 'default_db'
     assert graphiti.clients.driver._database == 'default_db'
+
+
+@pytest.mark.parametrize('route', [ExtractionRoute.COMBINED, ExtractionRoute.SEPARATE])
+async def test_fork_extraction_hook_and_routes_keep_request_scope(monkeypatch, route):
+    """Interleaved fork hooks and built-in extractors must use each caller's database."""
+    graphiti, base_driver = _make_graphiti()
+    seen = []
+
+    class Hook:
+        async def extract_single_episode(self, context):
+            await asyncio.sleep(0)
+            assert context.clients.driver._database == context.episode.group_id
+            seen.append(('hook', context.episode.group_id))
+            return route
+
+    async def extract(clients, episode, *args, **kwargs):
+        await asyncio.sleep(0)
+        assert clients.driver._database == episode.group_id
+        seen.append(('extract', episode.group_id))
+        return ([], [], {}) if route is ExtractionRoute.COMBINED else ([], {})
+
+    async def noop(*a, **k):
+        return None
+
+    graphiti.single_episode_extraction_hook = Hook()
+    monkeypatch.setattr(graphiti_module, 'extract_nodes_and_edges', extract)
+    monkeypatch.setattr(graphiti_module, 'extract_nodes', extract)
+    monkeypatch.setattr(graphiti_module, 'classify_entity_subtypes', noop)
+
+    async def worker(group_id):
+        _, _, clients = graphiti._resolve_request_scope(group_id)
+        episode = EpisodicNode(
+            name='test',
+            group_id=group_id,
+            source=EpisodeType.message,
+            source_description='test',
+            content='Alice likes Bob',
+            valid_at=utc_now(),
+        )
+        await graphiti._extract_single_episode(episode, [], None, None, {}, None, None, clients)
+
+    await asyncio.gather(worker('tenant_a'), worker('tenant_b'))
+    assert sorted(seen) == [
+        ('extract', 'tenant_a'),
+        ('extract', 'tenant_b'),
+        ('hook', 'tenant_a'),
+        ('hook', 'tenant_b'),
+    ]
+    assert graphiti.driver is base_driver
+    assert graphiti.clients.driver is base_driver
