@@ -166,6 +166,9 @@ async def test_edge_resolution_reports_endpoint_lookup_with_and_without_result(m
 def make_graphiti(concurrent: bool = False) -> tuple[Graphiti, Mock]:
     driver = Mock()
     driver._database = GROUP
+    # The seeded-uuid check reads the stored rows of the seeded uuids; nothing is stored here.
+    driver.entity_node_ops.get_by_uuids = AsyncMock(return_value=[])
+    driver.entity_edge_ops.get_by_uuids = AsyncMock(return_value=[])
     graphiti = Graphiti.__new__(Graphiti)
     graphiti.driver = driver
     graphiti.tracer = NoOpTracer()

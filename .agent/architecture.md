@@ -83,7 +83,9 @@ code, kept what 1.0.1 did not already do, and ported its tests.
 | Refusal of fork options outside serial `add_episode` | `graphiti.py` (`reject_fork_hooks`) | on | `tests/ingestion/test_concurrent_ingestion_fork_guard.py` |
 
 Files named `*_int.py` need a live database and are not part of the offline run. The compatibility workflow
-(`.github/workflows/menhir-compatibility.yml`) lists the ones that run against Neo4j 5.26 and `falkordblite==1.0.0`.
+(`.github/workflows/menhir-compatibility.yml`) lists the ones that run against Neo4j 5.26 and `falkordblite==1.0.0`; it also
+runs the upstream `test_edge_int` and `test_node_int`, and fails when every upstream database test was skipped. Upstream
+database files that call a real model, use stale stubs or need a server on localhost are left out (reasons in the workflow).
 
 ## Empty group id
 
@@ -111,8 +113,12 @@ Files named `*_int.py` need a live database and are not part of the offline run.
   explicit `None` uuid or episodes uses the default, and `None` for `group_id`, `name`, `fact` and the endpoint uuids
   becomes `''`. `generate_embedding` and `generate_name_embedding` treat a `None` fact or name as `''`.
 - Response models: `ExtractedEntity` (`prompts/extract_nodes.py`), `NodeResolutions` (`prompts/dedupe_nodes.py`) and
-  `CombinedExtraction` (`prompts/extract_nodes_and_edges.py`) have before-validators. They accept alias keys, drop rows that
-  cannot be repaired and fill defaults. `ExtractedEntity.episode_indices` defaults to `[0]`.
+  `CombinedExtraction` (`prompts/extract_nodes_and_edges.py`) have before-validators. They accept alias keys and fill
+  defaults. `CombinedExtraction` drops one unusable row (so one bad row does not lose the other facts); `NodeResolutions` and
+  `CombinedExtraction` raise `ValidationError` when the top-level array is missing, null or not a list, so a `{}` or
+  `{"error": ...}` reply is an error and gets no "no duplicates" result. `NodeResolutions` also raises on a row that is not an
+  object, a row without an integer `id`, and a missing or unreadable `duplicate_candidate_id` (an explicit null means -1).
+  `ExtractedEntity.episode_indices` defaults to `[0]`.
 - Records: `get_entity_node_from_record` (`nodes.py`) copies the record before changing it and repairs a `created_at`
   that ends in `Z[UTC]`. `driver/record_parsers.py::entity_node_from_record` calls it, so there is one implementation.
   `set_entity_record_group_id_resolver(resolver | None)` registers a process-level resolver of type
@@ -132,7 +138,8 @@ Files named `*_int.py` need a live database and are not part of the offline run.
   sent. A provider context-length error is mapped to the same error. A reply with `finish_reason == 'length'` raises
   `OutputTruncatedError` (`llm_client/errors.py`) before any parse, even if the text is valid JSON.
 - A reply that wraps its JSON in prose or a code fence is cut down to the JSON (`_extract_json_payload`); a reply that opens as
-  JSON and is broken is never salvaged from a nested fragment.
+  JSON and is broken is never salvaged from a nested fragment. The same holds for a document that follows prose: when a
+  brace that opens a document (`{"` or `[{`) fails to decode, the text is returned so the caller raises and retries.
 - Neither error is retried by the client (`is_server_or_retry_error` does not match them). Callers may retry with a
   higher limit or a smaller request. Node dedupe splits a too-large request (below); batched edge dedupe falls back to
   one call per edge.
@@ -213,8 +220,11 @@ All three are constructor arguments of `Graphiti` and run only in serial `add_ep
   edge keeps its earliest expiry. `EXPIRY_PROVIDERS = (NEO4J, FALKORDB)` in `edges.py`.
 - Contract: an edge read from the store is marked loaded (`_loaded_uuid`, property `_loaded_from_store`); the mark is
   bound to the uuid, survives `model_copy` and is lost if the uuid changes. Fresh edges save with MERGE; loaded edges save
-  with MATCH only, so a deleted edge is not recreated (logged at INFO). Neo4j locks the edge, reads the stored expiry,
-  replaces the edge and restores the earlier expiry (`_NEO4J_KEEP_STORED_EXPIRY`). FalkorDB does the same in one command
+  with MATCH only, so a deleted edge is not recreated (logged at INFO). On Neo4j a loaded edge first locks every stored copy
+  of its uuid and unlocks them in the same query (`_NEO4J_LOCK_STORED_COPIES`; the lock lasts to the end of the
+  transaction), so a delete that is still open makes the save wait; a row with no copy left, or no edge between its own
+  endpoints (the edge was moved), is skipped. It then matches the edge, reads the stored expiry, replaces the edge and
+  restores the earlier expiry (`_NEO4J_KEEP_STORED_EXPIRY`). FalkorDB does the same in one command
   (`_FALKOR_KEEP_STORED_EXPIRY`), and a batch that mixes fresh and loaded edges uses one mixed command
   (`get_falkor_mixed_edge_save_query`). The query returns `uuid, expired_at, invalid_at`; `apply_saved_expiry` writes the
   stored expiry back onto the caller's edge objects and `report_deleted_edges_not_saved` logs ids that matched nothing.
@@ -226,7 +236,7 @@ All three are constructor arguments of `Graphiti` and run only in serial `add_ep
 - Applies to every save, including bulk and `add_triplet` (decision D2).
 - Limits: Neptune and Relate keep upstream's blind saves and can still revive an expired edge or recreate a deleted one.
   A third-party `graph_ops` on Neo4j or FalkorDB that lacks the `loaded_edge_uuids` keyword raises `TypeError`.
-  Neo4j lock order and the FalkorDB single command were checked by query text offline; the `_int` tests need a database.
+  The `_int` tests check the Neo4j lock order and the FalkorDB single command on live databases; offline tests check query text only.
 - Tests: `tests/test_entity_edge_save_rules.py`, `test_entity_edge_save_rows.py`, `test_entity_edge_saved_expiry.py`,
   `test_entity_edge_save_keeps_expiry.py`, `test_entity_edge_save_after_delete.py`, and the `_int` versions of each plus
   `tests/test_falkor_edge_expiry_int.py` (compatibility workflow).
@@ -324,6 +334,10 @@ All are keyword-only arguments of `add_episode`, validated before any read or mo
 - `uuid_seed` (`seeded_uuids.py`): extracted nodes and edges get `seeded_uuid(seed, kind, index)` (uuid5), where index is the
   extraction list position. `uuid_seed_preserve` lists node uuids that keep theirs (their index is still used up) and needs a
   seed. Episodic edges are seeded in `_process_episode_data`. The source of a resolution decision cannot change a seeded uuid.
+  After reseeding, `ensure_seeded_uuids_free` reads the stored entities and entity edges that hold the new uuids (one batch
+  read each, none without items; nodes in `uuid_seed_preserve` are skipped) and raises `ValueError` before any write when a
+  stored entity has a different name or a stored edge a different fact (`normalize_string_exact`; edges compare by fact only
+  because their endpoints are still unresolved). The message names the uuid only.
 - `prompt_attributes`: `'all'` (default) or `'declared'`. `'declared'` shows only the attributes that the entity type declares
   in the dedupe candidates, the attribute prompt, the summary prompt and the endpoint merge. Storage is never filtered.
   Any other value raises `ValueError`.
@@ -371,7 +385,7 @@ write, embedding or model call.
 - Neptune and Relate have no edge save protections.
 - The FalkorDB engine must be 6.x. Nothing in the package checks this: the `falkordblite` extra in `pyproject.toml` is
   `>=0.5.0`, and only CI pins `falkordblite==1.0.0`. Do not run this line on engine 4.22.
-- Integration (`_int`) tests, Neo4j lock behaviour and live FalkorDB behaviour were not run when the units were ported; they
+- Integration (`_int`) tests, Neo4j lock behaviour and live FalkorDB behaviour are not part of the offline run; they
   run in the compatibility workflow. Prompt text was never run against a live model.
 - Hosts that registered a two-argument entity-record resolver, or that rely on the old default combined route, change behaviour.
 

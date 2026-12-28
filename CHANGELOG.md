@@ -26,6 +26,21 @@ What the fork keeps, each ported with its tests and each off or inert unless you
 - Edge saves on Neo4j and FalkorDB never make an expired edge live again, never recreate a deleted edge, and keep the
   earliest expiry. Copies of one edge are reconciled before saving.
 
+Fixes from the code review of this release:
+
+- Neo4j: a stale save of a loaded edge never creates an edge. It locks and unlocks every stored copy of the uuid, then
+  `MATCH`es between its own endpoints (no `MERGE`). A delete that ran first, or an edge that was moved and expired, is no
+  longer written back live or as a second copy.
+- A malformed model reply is an error, not an empty result: a missing, null or non-list `entity_resolutions`,
+  `extracted_entities` or `edges`, an unusable dedupe row, or a missing or unreadable `duplicate_candidate_id` raises
+  `ValidationError`. One unusable extraction row is still dropped.
+- A cut-off JSON document after prose raises (and is retried) instead of returning an inner fragment.
+- A repeated `uuid_seed` raises `ValueError` before any write when a seeded uuid is already stored for an entity with a
+  different name or an edge with a different fact (nodes in `uuid_seed_preserve` are skipped; edges compare by fact only).
+- `add_episode` asks `enabled_for_group` once, so fork options are never silently dropped.
+- Compatibility workflow: runs `test_edge_int` and `test_node_int`, and fails when every upstream database test is
+  skipped. The release check requires `seeded_uuids.py` in the wheel.
+
 What changed from 0.32.1.post7:
 
 - Batched edge deduplication is opt-in: `Graphiti(batch_edge_dedupe=True)`. It was on before.

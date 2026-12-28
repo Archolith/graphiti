@@ -83,9 +83,10 @@ class CombinedExtraction(BaseModel):
         Malformed entity rows are dropped; surviving rows keep only a stripped
         canonical-or-alias name and an integer-coerced ``entity_type_id``.
         Malformed edge rows are dropped; surviving rows keep their required
-        strings exactly and a filtered ``episode_indices`` list. Missing or
-        non-list arrays sanitize to ``[]`` here, while the outward JSON schema
-        still marks both arrays as required.
+        strings exactly and a filtered ``episode_indices`` list. One unusable
+        row never loses the other facts of the episode. A missing, null or
+        non-list ``extracted_entities`` or ``edges`` is left as it is, so
+        validation raises: a malformed reply is an error, never an empty result.
         """
         if not isinstance(data, dict):
             return data
@@ -117,7 +118,7 @@ class CombinedExtraction(BaseModel):
                 except (TypeError, ValueError):
                     entity_type_id = -1
                 entities.append({'name': name, 'entity_type_id': entity_type_id})
-        data['extracted_entities'] = entities
+            data['extracted_entities'] = entities
 
         raw_edges = data.get('edges')
         edges: list[dict[str, Any]] = []
@@ -146,7 +147,7 @@ class CombinedExtraction(BaseModel):
                 else:
                     normalized['episode_indices'] = [0]
                 edges.append(normalized)
-        data['edges'] = edges
+            data['edges'] = edges
 
         return data
 

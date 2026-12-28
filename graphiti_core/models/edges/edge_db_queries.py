@@ -120,17 +120,19 @@ def get_falkor_mixed_edge_save_query() -> str:
 
 
 # The save of an edge loaded from the store. After the endpoints match, every stored copy of
-# its uuid is locked; when none is left, another writer deleted the edge and the row is
-# skipped, so a stale save never recreates it. A delete that commits between reading the copies
-# and locking them fails this transaction instead. The copies are unlocked after the save (a
-# copy that is e already lost the lock to the full replace).
+# its uuid (between any two nodes) is locked and then unlocked in the same query. Neo4j holds a
+# lock until the transaction ends, whatever the property value is, so a delete that is still
+# open makes the save wait. When the delete has committed, no copy is left and the row is
+# skipped; when the edge was moved to other nodes, the MATCH between this row's own endpoints
+# finds nothing and the row is skipped too. The save only MATCHes, so it never creates the
+# edge. The unlock comes before the MATCH on purpose: a row dropped by the MATCH would never
+# reach an unlock placed after the save and would leave the lock property on the moved edge.
 _NEO4J_LOCK_STORED_COPIES = """
                 WITH source, target{carry}, [()-[stored:RELATES_TO {{uuid: {row}.uuid}}]->() | stored] AS stored_copies
                 WHERE size(stored_copies) > 0
                 FOREACH (stored IN stored_copies | SET stored._graphiti_save_lock = true)
-"""
-_NEO4J_UNLOCK_STORED_COPIES = """
                 FOREACH (stored IN stored_copies | REMOVE stored._graphiti_save_lock)
+                WITH source, target{carry}
 """
 
 
@@ -171,10 +173,9 @@ def get_entity_edge_save_query(provider: GraphProvider, stored: bool = False) ->
                         """
                     + _NEO4J_LOCK_STORED_COPIES.format(row='$edge_data', carry='')
                     + """
-                        MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
+                        MATCH (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)
                         """
-                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='$edge_data', carry=', stored_copies')
-                    + _NEO4J_UNLOCK_STORED_COPIES
+                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='$edge_data', carry='')
                     + save_embedding_query
                     + """
                 RETURN e.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at
@@ -234,10 +235,9 @@ def get_entity_edge_save_bulk_query(provider: GraphProvider, stored: bool = Fals
                     """
                     + _NEO4J_LOCK_STORED_COPIES.format(row='edge', carry=', edge')
                     + """
-                    MERGE (source)-[e:RELATES_TO {uuid: edge.uuid}]->(target)
+                    MATCH (source)-[e:RELATES_TO {uuid: edge.uuid}]->(target)
                     """
-                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='edge', carry=', edge, stored_copies')
-                    + _NEO4J_UNLOCK_STORED_COPIES
+                    + _NEO4J_KEEP_STORED_EXPIRY.format(row='edge', carry=', edge')
                     + save_embedding_query
                     + """
                 RETURN edge.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at

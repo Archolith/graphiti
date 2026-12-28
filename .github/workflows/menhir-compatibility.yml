@@ -89,10 +89,29 @@ jobs:
             tests/ingestion/test_concurrent_ingestion_falkordblite_int.py \
             --deselect tests/ingestion/test_concurrent_ingestion_falkordblite_int.py::test_scheduler_runs_many_units_on_one_graph
           python -c 'import xml.etree.ElementTree as ET; assert not ET.parse("live.xml").findall(".//skipped")'
-      - name: Upstream database tests on Neo4j
+      # The other upstream database files are left out on purpose (checked on a live Neo4j):
+      # test_entity_exclusion_int and test_graphiti_int call a real model (401 with a dummy key),
+      # test_identity_properties_int has a stale stub (no `reuse_name_embeddings`),
+      # test_node_delete_int calls delete_by_uuids without `group_id`, and
+      # test_namespace_group_routing_int needs a FalkorDB server on localhost:6379.
+      # test_edge_int and test_node_int carry no `integration` marker, so they run in a second command.
+      - name: Upstream database tests on Neo4j, at least one must pass
         run: |
-          uv run --no-sync pytest -q -rs -m integration \
+          uv run --no-sync pytest -q -rs -m integration --junitxml=upstream-marked.xml \
             tests/test_crud_operations_int.py \
             tests/test_group_isolation_int.py \
             tests/test_saga_save_int.py \
             tests/test_type_hierarchy_search_int.py
+          uv run --no-sync pytest -q -rs --junitxml=upstream-unmarked.xml \
+            tests/test_edge_int.py \
+            tests/test_node_int.py
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          for name in ("upstream-marked.xml", "upstream-unmarked.xml"):
+              suite = ET.parse(name).getroot().find("testsuite")
+              ran = int(suite.get("tests")) - int(suite.get("skipped"))
+              ran -= int(suite.get("failures")) + int(suite.get("errors"))
+              if ran < 1:
+                  raise SystemExit(f"{name}: no test passed (all were skipped)")
+          PY

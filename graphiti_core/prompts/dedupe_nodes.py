@@ -48,33 +48,46 @@ def _coerce_int(value: Any) -> int | None:
 
 
 class NodeResolutions(BaseModel):
-    entity_resolutions: list[NodeDuplicate] = Field(
-        default_factory=list, description='List of resolved nodes'
-    )
+    entity_resolutions: list[NodeDuplicate] = Field(..., description='List of resolved nodes')
 
     @model_validator(mode='before')
     @classmethod
     def _normalize_entity_resolutions(cls, data: Any) -> Any:
+        """Read integer-like text as an int and a null name as ''.
+
+        A malformed reply is an error, never an empty result: a missing, null or non-list
+        ``entity_resolutions``, a row that is not an object, a row whose ``id`` is not an
+        integer, and a missing or unreadable ``duplicate_candidate_id`` all raise. An explicit
+        null ``duplicate_candidate_id`` means no duplicate (-1).
+        """
         if not isinstance(data, dict):
             return data
         d = dict(data)
         raw = d.get('entity_resolutions')
-        if raw is None or not isinstance(raw, list):
-            d['entity_resolutions'] = []
-            return d
+        if not isinstance(raw, list):
+            return d  # missing, null or not a list: the required field raises
         normalized: list[dict[str, Any]] = []
         for entry in raw:
             if not isinstance(entry, dict):
-                continue
+                raise ValueError('entity_resolutions row is not an object')
             item = dict(entry)
             coerced_id = _coerce_int(item.get('id'))
             if coerced_id is None:
-                continue
+                raise ValueError('entity_resolutions row has no integer id')
             item['id'] = coerced_id
             if item.get('name') is None:
                 item['name'] = ''
-            coerced_dup = _coerce_int(item.get('duplicate_candidate_id'))
-            item['duplicate_candidate_id'] = -1 if coerced_dup is None else coerced_dup
+            if 'duplicate_candidate_id' not in item:
+                raise ValueError('entity_resolutions row has no duplicate_candidate_id')
+            if item['duplicate_candidate_id'] is None:
+                item['duplicate_candidate_id'] = -1
+            else:
+                coerced_dup = _coerce_int(item['duplicate_candidate_id'])
+                if coerced_dup is None:
+                    raise ValueError(
+                        'entity_resolutions row has an unreadable duplicate_candidate_id'
+                    )
+                item['duplicate_candidate_id'] = coerced_dup
             normalized.append(item)
         d['entity_resolutions'] = normalized
         return d

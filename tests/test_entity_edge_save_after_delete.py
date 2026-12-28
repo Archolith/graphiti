@@ -80,9 +80,9 @@ SINGLE_PARTS = [
     '[()-[stored:RELATES_TO {uuid: $edge_data.uuid}]->() | stored] AS stored_copies',
     'WHERE size(stored_copies) > 0',
     'FOREACH (stored IN stored_copies | SET stored._graphiti_save_lock = true)',
-    'MERGE (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)',
-    'stored_expired_at',  # the keep-stored-expiry guard
     'FOREACH (stored IN stored_copies | REMOVE stored._graphiti_save_lock)',
+    'MATCH (source)-[e:RELATES_TO {uuid: $edge_data.uuid}]->(target)',
+    'stored_expired_at',  # the keep-stored-expiry guard
     'RETURN e.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at',
 ]
 BULK_PARTS = [
@@ -92,9 +92,9 @@ BULK_PARTS = [
     '[()-[stored:RELATES_TO {uuid: edge.uuid}]->() | stored] AS stored_copies',
     'WHERE size(stored_copies) > 0',
     'FOREACH (stored IN stored_copies | SET stored._graphiti_save_lock = true)',
-    'MERGE (source)-[e:RELATES_TO {uuid: edge.uuid}]->(target)',
-    'stored_expired_at',
     'FOREACH (stored IN stored_copies | REMOVE stored._graphiti_save_lock)',
+    'MATCH (source)-[e:RELATES_TO {uuid: edge.uuid}]->(target)',
+    'stored_expired_at',
     'RETURN edge.uuid AS uuid, e.expired_at AS expired_at, e.invalid_at AS invalid_at',
 ]
 
@@ -109,9 +109,11 @@ def test_stored_neo4j_query_parts_in_order(builder, parts) -> None:
     positions = _order(query, parts)
     assert positions == sorted(positions)
     assert len(set(positions)) == len(positions)
-    # the lock is set before the guard reads, and the vector call sits between unlock and RETURN
+    # lock and unlock come before the MATCH (a dropped row must not keep the lock), the stored
+    # save never creates the edge, and the vector call sits between the guard and RETURN
     vector = 'db.create.setRelationshipVectorProperty'
     assert positions[-2] < query.index(vector) < positions[-1]
+    assert 'MERGE' not in query
     assert query.count('SET stored._graphiti_save_lock') == 1
     assert query.count('REMOVE stored._graphiti_save_lock') == 1
 

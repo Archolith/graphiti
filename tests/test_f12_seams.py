@@ -36,7 +36,7 @@ from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.ingestion import ConcurrentIngestionConfig
 from graphiti_core.ingestion.change_set import ResolutionTrace
 from graphiti_core.nodes import EntityNode, EpisodeType, EpisodicNode
-from graphiti_core.seeded_uuids import reseed_extraction, seeded_uuid
+from graphiti_core.seeded_uuids import ensure_seeded_uuids_free, reseed_extraction, seeded_uuid
 from tests.graphiti_test_helpers import make_bare_graphiti
 from tests.ingestion import test_concurrent_ingestion_fork_guard as guard
 from tests.llm_runtime_helpers import make_llm_runtime
@@ -81,9 +81,13 @@ def _episode() -> EpisodicNode:
     )
 
 
-def _clients() -> GraphitiClients:
+def _clients(stored_nodes: list[EntityNode] | None = None, stored_edges=None) -> GraphitiClients:
+    # The seeded-uuid check reads the stored rows of the seeded uuids through these two ops.
+    driver = MagicMock()
+    driver.entity_node_ops.get_by_uuids = AsyncMock(return_value=stored_nodes or [])
+    driver.entity_edge_ops.get_by_uuids = AsyncMock(return_value=stored_edges or [])
     return GraphitiClients.model_construct(
-        driver=MagicMock(),
+        driver=driver,
         embedder=MagicMock(),
         cross_encoder=MagicMock(),
         llm_runtime=make_llm_runtime(MagicMock()),
@@ -175,10 +179,13 @@ class _ForceCombined:
         return ExtractionRoute.COMBINED
 
 
+_LAST: dict[str, SimpleNamespace] = {}
+
+
 async def _add_episode(monkeypatch, *, separate: bool = False, **options: Any) -> SimpleNamespace:
     stubs = _Stubs(monkeypatch, separate=separate)
     graphiti = make_bare_graphiti()
-    clients = _clients()
+    clients = _clients(options.pop('stored_nodes', None), options.pop('stored_edges', None))
     graphiti.clients = clients
     # Without a hook the default route is the separate one.
     graphiti.single_episode_extraction_hook = None if separate else _ForceCombined()
@@ -189,6 +196,7 @@ async def _add_episode(monkeypatch, *, separate: bool = False, **options: Any) -
     graphiti._merge_materialized_endpoint_nodes = AsyncMock()
     graphiti._process_episode_data = AsyncMock(side_effect=lambda ep, *a, **k: ([], ep))
     edge_types = None
+    _LAST['run'] = SimpleNamespace(stubs=stubs, graphiti=graphiti)  # kept when the call raises
     result = await graphiti.add_episode(
         name='episode',
         episode_body='Alice likes Bob',
@@ -240,6 +248,100 @@ async def test_without_seed_uuids_are_random(monkeypatch):
     args, kwargs = _process_args(run)
     assert 'uuid_seed' not in kwargs
     assert args[1][0].uuid != seeded_uuid('s', 'node', 0)
+
+
+# A repeated seed never overwrites a different stored item (review B5).
+
+
+def _stored_node(index: int, name: str) -> EntityNode:
+    node = _node(name)
+    node.uuid = seeded_uuid('s', 'node', index)
+    return node
+
+
+def _stored_edge(index: int, fact: str) -> EntityEdge:
+    edge = _edge(_node('X'), _node('Y'))
+    edge.uuid = seeded_uuid('s', 'edge', index)
+    edge.fact = fact
+    return edge
+
+
+async def test_same_seed_other_node_raises_before_any_write(monkeypatch):
+    stub_nodes = [_stored_node(0, 'Zed')]
+    with pytest.raises(ValueError, match='already stored') as caught:
+        await _add_episode(monkeypatch, uuid_seed='s', stored_nodes=stub_nodes)
+    message = str(caught.value)
+    assert stub_nodes[0].uuid in message
+    assert 'Zed' not in message and 'Alice' not in message
+    last = _LAST['run']
+    last.stubs.resolve_nodes.assert_not_awaited()
+    last.stubs.resolve_edges.assert_not_awaited()
+    last.graphiti._process_episode_data.assert_not_awaited()
+
+
+async def test_same_seed_other_fact_raises_and_names_no_fact(monkeypatch):
+    stored = [_stored_edge(0, 'Somebody else entirely')]
+    with pytest.raises(ValueError, match='already stored') as caught:
+        await _add_episode(monkeypatch, uuid_seed='s', stored_edges=stored)
+    assert 'Somebody' not in str(caught.value)
+    assert 'Alice' not in str(caught.value)
+
+
+async def test_same_seed_same_items_still_passes(monkeypatch):
+    # The same names and fact (case and spacing do not count), stored at the same uuids.
+    nodes = [_stored_node(0, 'alice'), _stored_node(1, 'BOB')]
+    edges = [_stored_edge(0, 'alice  likes bob')]
+    run = await _add_episode(monkeypatch, uuid_seed='s', stored_nodes=nodes, stored_edges=edges)
+    assert run.graphiti._process_episode_data.await_count == 1
+
+
+async def test_seeded_check_ignores_endpoints_of_the_stored_edge(monkeypatch):
+    # An honest re-run has unresolved endpoints; only the fact is compared.
+    edge = _stored_edge(0, 'Alice likes Bob')
+    edge.source_node_uuid = 'some-other-node'
+    run = await _add_episode(monkeypatch, uuid_seed='s', stored_edges=[edge])
+    assert run.graphiti._process_episode_data.await_count == 1
+
+
+async def test_seeded_check_on_the_separate_route_reads_endpoints_and_edges(monkeypatch):
+    stored = [_stored_edge(0, 'Alice likes Carol, unrelated')]
+    with pytest.raises(ValueError, match='already stored'):
+        await _add_episode(monkeypatch, separate=True, uuid_seed='s', stored_edges=stored)
+
+
+async def test_preserved_node_is_not_read(monkeypatch):
+    stubs = _Stubs(monkeypatch, separate=False)
+    clients = _clients(stored_nodes=[_stored_node(0, 'Other')])
+    await ensure_seeded_uuids_free(
+        clients.driver, GROUP_ID, [stubs.a], None, preserve={stubs.a.uuid}
+    )
+    clients.driver.entity_node_ops.get_by_uuids.assert_not_awaited()
+
+
+async def test_no_seed_reads_nothing(monkeypatch):
+    stubs = _Stubs(monkeypatch, separate=False)
+    graphiti = make_bare_graphiti()
+    clients = _clients()
+    graphiti.clients = clients
+    graphiti.single_episode_extraction_hook = _ForceCombined()
+    graphiti.driver = clients.driver
+    graphiti.tracer = MagicMock()
+    graphiti._resolve_request_scope = MagicMock(return_value=(GROUP_ID, clients.driver, clients))
+    graphiti.retrieve_episodes = AsyncMock(return_value=[])
+    graphiti._process_episode_data = AsyncMock(side_effect=lambda ep, *a, **k: ([], ep))
+    await graphiti.add_episode(
+        name='e', episode_body='b', source_description='t', reference_time=NOW, group_id=GROUP_ID
+    )
+    clients.driver.entity_node_ops.get_by_uuids.assert_not_awaited()
+    clients.driver.entity_edge_ops.get_by_uuids.assert_not_awaited()
+    assert stubs is not None
+
+
+async def test_empty_extraction_reads_nothing():
+    clients = _clients()
+    await ensure_seeded_uuids_free(clients.driver, GROUP_ID, [], [])
+    clients.driver.entity_node_ops.get_by_uuids.assert_not_awaited()
+    clients.driver.entity_edge_ops.get_by_uuids.assert_not_awaited()
 
 
 async def test_episodic_edges_are_seeded_in_process_episode_data(monkeypatch):

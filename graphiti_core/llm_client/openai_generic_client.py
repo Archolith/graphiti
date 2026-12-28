@@ -159,9 +159,11 @@ class OpenAIGenericClient(LLMClient):
         ``JSONDecodeError`` — preserving the existing retry semantics for genuinely
         retryable parse failures.
 
-        A reply that opens as a JSON document is decoded only from its start. Scanning
-        inside it would return a nested fragment of a broken or cut-off document as if it
-        were the whole payload.
+        A reply that opens as a JSON document is decoded only from its start, and so is a
+        document that follows prose: when a brace that opens a document (``{"`` or ``[{``)
+        fails to decode, the original text is returned. Scanning inside it would return a
+        nested fragment of a broken or cut-off document as if it were the whole payload.
+        A brace that does not open a document (``{a}``, ``[1]``) is skipped.
         """
         try:
             json.loads(text)
@@ -183,6 +185,10 @@ class OpenAIGenericClient(LLMClient):
             try:
                 _, end = decoder.raw_decode(text, index)
             except json.JSONDecodeError:
+                if _JSON_DOCUMENT_START.match(text, index) is not None:
+                    # A document opens here and is cut off or broken. Scanning on would return
+                    # one of its inner fragments as the payload; fail so the caller retries.
+                    return text
                 continue
             return text[index:end]
         return text

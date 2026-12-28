@@ -72,6 +72,7 @@ jobs:
                   "graphiti_core/identity_gate.py",
                   "graphiti_core/node_pre_resolution.py",
                   "graphiti_core/publish_fence.py",
+                  "graphiti_core/seeded_uuids.py",
                   "graphiti_core/llm_client/request_guard.py",
               }
               if not required_hooks.issubset(names):

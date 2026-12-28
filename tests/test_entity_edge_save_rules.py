@@ -330,7 +330,8 @@ def test_rule3_neo4j_stored_query_locks_stored_copies(
     assert f'[()-[stored:RELATES_TO {{uuid: {row}.uuid}}]->() | stored] AS stored_copies' in text
     assert 'WHERE size(stored_copies) > 0' in text
     assert 'FOREACH (stored IN stored_copies | SET stored._graphiti_save_lock = true)' in text
-    assert text.index('SET stored._graphiti_save_lock = true') < text.index('MERGE (source)-[')
+    assert text.index('SET stored._graphiti_save_lock = true') < text.index('MATCH (source)-[')
+    assert 'MERGE' not in text  # a stored save never creates the edge
 
 
 @pytest.mark.parametrize(('builder', 'bulk'), QUERY_BUILDER_PARAMS)
@@ -642,16 +643,21 @@ def test_rule8_neo4j_plain_query_locks_before_read_and_replaces_after(
 
 
 @pytest.mark.parametrize(('builder', 'bulk'), QUERY_BUILDER_PARAMS)
-def test_rule8_neo4j_stored_query_locks_copies_before_merge_and_unlocks_after(
+def test_rule8_neo4j_stored_query_locks_and_unlocks_copies_before_its_match(
     builder: Callable[..., str], bulk: bool
 ) -> None:
-    """Rule 8: the stored Neo4j save locks the copies before its MERGE and unlocks after."""
+    """Rule 8: the stored Neo4j save locks and unlocks the copies, then MATCHes the edge.
+
+    The unlock comes before the MATCH: a row the MATCH drops (the edge was moved) never reaches
+    a later unlock and would keep the lock property for good. There is no MERGE.
+    """
     text = _squash(builder(GraphProvider.NEO4J, stored=True))
     lock = text.index('SET stored._graphiti_save_lock = true')
-    merge = text.index('MERGE (source)-[')
     unlock = text.index('REMOVE stored._graphiti_save_lock')
+    match = text.index('MATCH (source)-[')
     returned = text.rindex('RETURN')
-    assert lock < merge < unlock < returned
+    assert lock < unlock < match < returned
+    assert 'MERGE' not in text
 
 
 @pytest.mark.parametrize('stored', STORED_PARAMS)

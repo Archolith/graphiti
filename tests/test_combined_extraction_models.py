@@ -35,20 +35,26 @@ def test_schema_marks_both_arrays_required_with_descriptions() -> None:
     assert schema['properties']['edges']['description'] == 'List of extracted relationship facts'
 
 
-def test_missing_arrays_sanitize_to_empty_lists() -> None:
-    result = CombinedExtraction.model_validate({})
-    assert result.extracted_entities == []
-    assert result.edges == []
+@pytest.mark.parametrize(
+    'payload',
+    [
+        {},
+        {'error': 'overloaded'},
+        {'edges': []},
+        {'extracted_entities': []},
+        _payload('not a list', []),
+        _payload([], 42),
+        _payload(None, []),
+        _payload([], None),
+    ],
+)
+def test_missing_null_or_non_list_arrays_raise(payload: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        CombinedExtraction.model_validate(payload)
 
 
-def test_non_list_arrays_sanitize_to_empty_lists() -> None:
-    result = CombinedExtraction.model_validate(_payload('not a list', 42))
-    assert result.extracted_entities == []
-    assert result.edges == []
-
-
-def test_null_arrays_sanitize_to_empty_lists() -> None:
-    result = CombinedExtraction.model_validate(_payload(None, None))
+def test_empty_arrays_are_valid() -> None:
+    result = CombinedExtraction.model_validate(_payload([], []))
     assert result.extracted_entities == []
     assert result.edges == []
 

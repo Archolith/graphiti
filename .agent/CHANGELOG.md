@@ -23,6 +23,11 @@ or released. Entries below this one describe the old 0.31/0.32 line and are cut 
   refusal of fork options outside serial `add_episode` (`reject_fork_hooks`).
 - F13: FalkorDB session records, `extraction.route` span attribute, MCP `get_status` reads the count with `execute_query`.
 - F14 (`1c8ecb6`): `.github/workflows/menhir-compatibility.yml` runs the fork's tests on Neo4j 5.26 and `falkordblite==1.0.0`.
+- Review fixes: B1/B2 Neo4j stored saves lock, unlock, then `MATCH` (no `MERGE`); B3 `NodeResolutions` and
+  `CombinedExtraction` raise on a missing, null or non-list top-level array and on an unusable dedupe row; B4
+  `_extract_json_payload` returns the text when a document that follows prose fails to decode; B5
+  `ensure_seeded_uuids_free` refuses a repeated `uuid_seed` over a different stored entity or fact; L1 one
+  `enabled_for_group` call per `add_episode`; L10-L12 workflow edits.
 - Not ported: `toString()` range patch (engine 6.x is required instead), fulltext ranking seam, add_triplet-only own-copy rules.
 - Docs: `architecture.md` and `data_models.md` rewritten for this line; `README.md` and `workflows/code_conventions.md` corrected.
 

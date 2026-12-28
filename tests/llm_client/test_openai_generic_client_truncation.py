@@ -130,6 +130,45 @@ async def test_complete_and_prose_wrapped_replies_still_parse(content, expected)
     assert await client._generate_response(_messages(), model=client.model) == expected
 
 
+CUT_AFTER_PROSE = 'Result:\n{"entity_resolutions": [{"id": 0, "name": "a"}, {"id": 1, "na'
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        CUT_AFTER_PROSE,
+        f'Here you go:\n```json\n{CUT_IN_EDGES}',
+        f'Note {{a}} first. {CUT_IN_ENTITIES}',
+        f'Result: {CUT_ARRAY}',
+    ],
+)
+async def test_cut_off_document_after_prose_raises_and_is_retried(content, monkeypatch):
+    async def no_sleep(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr('asyncio.sleep', no_sleep)
+    client, completions = _make_client(content)
+
+    with pytest.raises(json.JSONDecodeError):
+        await client.generate_response(_messages())
+
+    assert len(completions.create_calls) == 4
+
+
+@pytest.mark.parametrize(
+    ('content', 'expected'),
+    [
+        ('Use {a} or [Note] then: {"foo": "bar"}', {'foo': 'bar'}),
+        ('Result:\n{"foo": "bar"}', {'foo': 'bar'}),
+        ('Result: [{"foo": "bar"}] done', [{'foo': 'bar'}]),
+    ],
+)
+def test_prose_then_valid_document_and_inert_braces_still_parse(content, expected):
+    payload = OpenAIGenericClient._extract_json_payload(content)
+
+    assert json.loads(payload) == expected
+
+
 async def test_truncation_is_not_retried_at_the_same_limit():
     client, completions = _make_client(CUT_IN_EDGES, finish_reason='length')
 

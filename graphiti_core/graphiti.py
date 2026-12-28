@@ -96,7 +96,7 @@ from graphiti_core.search.search_utils import (
     RELEVANT_SCHEMA_LIMIT,
     get_mentioned_nodes,
 )
-from graphiti_core.seeded_uuids import reseed_extraction, seeded_uuid
+from graphiti_core.seeded_uuids import ensure_seeded_uuids_free, reseed_extraction, seeded_uuid
 from graphiti_core.telemetry import capture_event
 from graphiti_core.tracer import Tracer, create_tracer
 from graphiti_core.utils.bulk_utils import (
@@ -1188,6 +1188,10 @@ class Graphiti:
                 reseed_extraction(
                     uuid_seed, materialized_nodes, extracted_edges, node_kind='endpoint'
                 )
+                # Refuse before any write when a seeded uuid holds a different stored item.
+                await ensure_seeded_uuids_free(
+                    clients.driver, group_id, materialized_nodes, extracted_edges
+                )
 
         # Merge only nodes that extract_edges newly materialized — never the full
         # pre-resolution extracted_nodes list, which also contains deduped duplicates
@@ -1799,7 +1803,11 @@ class Graphiti:
         uuid_seed : str | None
             Optional. Gives the extracted nodes, edges, materialized endpoints and episodic edges
             uuids that depend only on the seed and the extraction order, so a repeated run with
-            the same seed and the same extraction has the same uuids.
+            the same seed and the same extraction has the same uuids. A seed is not reusable for
+            a different extraction: when a seeded uuid is already stored for an entity with a
+            different name or an edge with a different fact, the call raises ValueError before
+            any write (nodes in ``uuid_seed_preserve`` are not checked; edges are compared by
+            fact only).
         uuid_seed_preserve : Collection[str] | None
             Optional, only with ``uuid_seed`` (ValueError otherwise). An extracted node whose uuid
             is in this set keeps it instead of getting a seeded uuid; its position is still
@@ -1854,7 +1862,10 @@ class Graphiti:
         # Resolve the driver and clients for this group without changing the shared driver.
         group_id, driver, clients = self._resolve_request_scope(group_id)
 
-        if self._concurrent_ingestion_enabled(group_id):
+        # Asked once: a callable that changes its answer between the two checks below must not
+        # let the fork options pass the refusal and then be dropped by the concurrent route.
+        concurrent_ingestion = self._concurrent_ingestion_enabled(group_id)
+        if concurrent_ingestion:
             self._reject_fork_hooks(
                 'add_episode with concurrent ingestion',
                 {
@@ -1871,7 +1882,7 @@ class Graphiti:
         if saga is not None and saga_previous_episode_uuid is not None:
             await get_episode_by_uuid(driver, saga_previous_episode_uuid, group_id=group_id)
 
-        if self._concurrent_ingestion_enabled(group_id):
+        if concurrent_ingestion:
             if uuid is not None:
                 await get_episode_by_uuid(driver, uuid, group_id=group_id)
             if previous_episode_uuids is not None:
@@ -1964,6 +1975,14 @@ class Graphiti:
                         extracted_nodes,
                         precomputed_edges,
                         node_episode_index_map,
+                        preserve=uuid_seed_preserve or (),
+                    )
+                    # Refuse before any write when a seeded uuid holds a different stored item.
+                    await ensure_seeded_uuids_free(
+                        driver,
+                        group_id,
+                        extracted_nodes,
+                        precomputed_edges,
                         preserve=uuid_seed_preserve or (),
                     )
 

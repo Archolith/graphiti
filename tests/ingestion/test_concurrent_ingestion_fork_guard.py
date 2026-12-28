@@ -16,6 +16,7 @@ limitations under the License.
 
 # Tests for the refusal of the hooks by the entry points that do not run them.
 
+import contextlib
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock
 
@@ -132,6 +133,45 @@ async def test_an_empty_preserved_edge_attributes_does_not_refuse():
 
     graphiti._concurrent_ingestor.add_episode.assert_awaited_once()
     graphiti._concurrent_ingestor.add_episode_bulk.assert_awaited_once()
+
+
+async def test_enabled_for_group_is_asked_once_so_fork_options_are_never_dropped():
+    # A callable that says no and then yes must not let `uuid_seed` skip the refusal (no answer)
+    # and then be dropped by the concurrent route (yes answer).
+    answers = [False, True, True]
+    asked: list[str] = []
+
+    def enabled_for_group(group_id: str) -> bool:
+        asked.append(group_id)
+        return answers[len(asked) - 1]
+
+    graphiti = make_graphiti(
+        ConcurrentIngestionConfig(window=4, enabled_for_group=enabled_for_group)
+    )
+
+    # The first answer was no, so the call takes the single-episode path, which cannot finish
+    # on test doubles; only the route it did not take matters here.
+    with contextlib.suppress(Exception):
+        await add_episode(graphiti, uuid_seed='s')
+
+    assert asked[:1] == [GROUP]
+    graphiti._concurrent_ingestor.add_episode.assert_not_awaited()
+
+
+async def test_enabled_for_group_answer_is_reused_for_the_concurrent_route():
+    answers = [True, False, False]
+    asked: list[str] = []
+
+    def enabled_for_group(group_id: str) -> bool:
+        asked.append(group_id)
+        return answers[len(asked) - 1]
+
+    graphiti = make_graphiti(
+        ConcurrentIngestionConfig(window=4, enabled_for_group=enabled_for_group)
+    )
+
+    assert await add_episode(graphiti) is ROUTED
+    assert asked == [GROUP]
 
 
 async def test_no_hook_routes_to_the_concurrent_ingestor():
