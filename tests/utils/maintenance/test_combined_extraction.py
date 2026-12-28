@@ -512,19 +512,25 @@ def test_combined_extraction_uses_c2_system_and_instruction_text() -> None:
 
     system, user = extract_message(context)
 
-    assert system.content == (
+    # The static instructions follow the persona in the system message (prompt-cache split, see
+    # tests/prompts/test_extract_nodes_and_edges_prompt_cacheable.py); the user message holds
+    # only per-call content. The text itself is upstream's.
+    persona, instructions = system.content.split('\n\n', 1)
+    assert persona == (
         'You build the long-term memory of an AI agent. From each conversation you extract the '
         'entities and the relationship facts that the agent will need later to answer questions, '
         'personalize responses, and continue work. The original conversation will not be available '
         'later: only your entities and facts will remain, so each fact must stand alone.'
     )
-    assert user.content.startswith(
+    assert instructions.startswith(
         '# Goal\nTurn CURRENT MESSAGES into a knowledge graph: a list of entities and a list of '
         'facts (edges) between them.'
     )
-    assert '# What good output looks like' in user.content
-    assert 'ENTITY RULES:' not in user.content
-    assert 'FACT RULES:' not in user.content
+    assert '# What good output looks like' in instructions
+    for message in (system, user):
+        assert 'ENTITY RULES:' not in message.content
+        assert 'FACT RULES:' not in message.content
+    assert '# Goal' not in user.content
 
 
 @pytest.mark.asyncio

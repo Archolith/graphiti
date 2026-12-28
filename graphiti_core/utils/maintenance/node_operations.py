@@ -38,6 +38,7 @@ from graphiti_core.prompts.extract_nodes import (
     ExtractedEntity,
     SummarizedEntities,
 )
+from graphiti_core.prompts.prompt_helpers import attributes_for_prompt
 from graphiti_core.search.search_filters import SearchFilters
 from graphiti_core.search.search_utils import node_similarity_search
 from graphiti_core.utils.datetime_utils import utc_now
@@ -695,7 +696,7 @@ async def _resolve_with_llm(
         {
             'id': i,
             'name': node.name,
-            'entity_type': node.labels,
+            'entity_type': sorted(node.labels),
             'entity_type_description': _get_entity_type_description(node.labels, entity_types_dict),
         }
         for i, node in enumerate(llm_extracted_nodes)
@@ -711,10 +712,10 @@ async def _resolve_with_llm(
 
     existing_nodes_context = [
         {
-            **candidate.attributes,
+            **attributes_for_prompt(candidate.attributes),
             'candidate_id': i,
             'name': candidate.name,
-            'entity_types': candidate.labels,
+            'entity_types': sorted(candidate.labels),
             'summary': candidate.summary[:120] if candidate.summary else '',
         }
         for i, candidate in enumerate(indexes.existing_nodes)
@@ -1136,8 +1137,8 @@ async def _extract_entity_attributes(
         # should not include summary
         node_data={
             'name': node.name,
-            'entity_types': _entity_type_labels_for_node(node, entity_types),
-            'attributes': prior_attributes,
+            'entity_types': sorted(_entity_type_labels_for_node(node, entity_types)),
+            'attributes': attributes_for_prompt(prior_attributes),
         },
         episode=episode,
         previous_episodes=previous_episodes,
@@ -1288,8 +1289,8 @@ async def _process_summary_flight(
         {
             'name': node.name,
             'summary': node.summary,
-            'entity_types': node_type_labels[node.uuid],
-            'attributes': node.attributes,
+            'entity_types': sorted(node_type_labels[node.uuid]),
+            'attributes': attributes_for_prompt(node.attributes or {}),
         }
         for node in nodes
     ]

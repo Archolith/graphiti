@@ -75,6 +75,8 @@ class OpenAIGenericClient(LLMClient):
         max_tokens: int = DEFAULT_MAX_TOKENS,
         structured_output_mode: StructuredOutputMode = 'json_schema',
         request_guard: RequestGuard | None = None,
+        *,
+        prompt_caching: bool = False,
     ):
         """Initialize the client with its configuration and API client.
 
@@ -90,9 +92,14 @@ class OpenAIGenericClient(LLMClient):
                 resolver, lifecycle hook, failure listener, correlation provider). See
                 :mod:`graphiti_core.llm_client.request_guard`. With no guard the client
                 behaves as upstream.
+            prompt_caching: Keyword-only. False (default) sends the explicit
+                ``prompt_cache_options`` that upstream sends for ``gpt-6*`` models, which
+                turns off prefix caching. True omits the field so the provider's default
+                caching applies and static-first prompts can be cached.
         """
         super().__init__(config)
 
+        self.prompt_caching = prompt_caching
         self.max_tokens = max_tokens
         self.structured_output_mode: StructuredOutputMode = structured_output_mode
         self.request_guard: RequestGuard | None = request_guard
@@ -254,7 +261,9 @@ class OpenAIGenericClient(LLMClient):
                 request_kwargs['max_completion_tokens'] = request_kwargs.pop('max_tokens')
             if not BaseOpenAIClient._is_reasoning_model(model_name):
                 request_kwargs['temperature'] = self.temperature
-            cache_options = BaseOpenAIClient._prompt_cache_options(model_name)
+            cache_options = (
+                None if self.prompt_caching else BaseOpenAIClient._prompt_cache_options(model_name)
+            )
             if cache_options is not None:
                 request_kwargs['extra_body'] = {'prompt_cache_options': cache_options}
 

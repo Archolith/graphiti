@@ -221,13 +221,19 @@ Turn CURRENT MESSAGES into a knowledge graph: a list of entities and a list of f
 Return only the JSON object: {"extracted_entities":[{"name":"...","entity_type_id":0}],"edges":[{"source_entity_name":"...","target_entity_name":"...","relation_type":"...","fact":"...","episode_indices":[0]}]}."""
 
 
-def _build_extract_user_prompt(context: dict[str, Any]) -> str:
+def _build_extract_static_prompt(context: dict[str, Any]) -> str:
+    """Instruction text and type catalogs: static for a deployment, so cacheable."""
     return f"""{_COMBINED_EXTRACTION_INSTRUCTIONS}
 
 <ENTITY TYPES>
 {context['entity_types']}
 </ENTITY TYPES>
-{_build_edge_types_section(context.get('edge_types'), context.get('strict_edge_types', False))}
+{_build_edge_types_section(context.get('edge_types'), context.get('strict_edge_types', False))}"""
+
+
+def _build_extract_per_call_prompt(context: dict[str, Any]) -> str:
+    """Per-call content: custom instructions, previous messages and current messages."""
+    return f"""
 {_build_custom_instructions_section(context.get('custom_extraction_instructions'))}
 <PREVIOUS MESSAGES>
 {to_prompt_json([ep for ep in context['previous_episodes']])}
@@ -239,10 +245,22 @@ def _build_extract_user_prompt(context: dict[str, Any]) -> str:
 """
 
 
+def _build_extract_user_prompt(context: dict[str, Any]) -> str:
+    """The unsplit upstream user prompt: static part followed by per-call part."""
+    return _build_extract_static_prompt(context) + _build_extract_per_call_prompt(context)
+
+
 def extract_message(context: dict[str, Any]) -> list[Message]:
+    # GPT-5.6+ models only reuse cached prefixes at message boundaries. Everything static for a
+    # deployment (instructions, type catalogs) goes in the system message; only per-call content
+    # stays in the user message. The text is upstream's byte for byte: system == persona + a
+    # blank line + static part, and static part + user == upstream's single user message.
     return [
-        Message(role='system', content=_SYSTEM_PROMPT),
-        Message(role='user', content=_build_extract_user_prompt(context)),
+        Message(
+            role='system',
+            content=_SYSTEM_PROMPT + '\n\n' + _build_extract_static_prompt(context),
+        ),
+        Message(role='user', content=_build_extract_per_call_prompt(context)),
     ]
 
 

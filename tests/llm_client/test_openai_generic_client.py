@@ -214,6 +214,54 @@ async def test_default_model_uses_gpt_6_request_options():
 
 
 @pytest.mark.parametrize(
+    ('prompt_caching', 'expect_field'),
+    [(False, True), (True, False)],
+)
+@pytest.mark.asyncio
+async def test_prompt_caching_switch_on_gpt_6_model(prompt_caching, expect_field):
+    completions = DummyChatCompletions()
+    client = OpenAIGenericClient(
+        config=LLMConfig(api_key='test', model='gpt-6-luna'),
+        client=DummyClient(completions),
+        prompt_caching=prompt_caching,
+    )
+
+    await client.generate_response(_messages(), response_model=ResponseModel)
+
+    call = completions.create_calls[0]
+    if expect_field:
+        assert call['extra_body'] == {'prompt_cache_options': {'mode': 'explicit'}}
+    else:
+        assert 'extra_body' not in call
+    # Only the caching field differs; the rest of the gpt-6 request is unchanged.
+    assert 'max_completion_tokens' in call
+    assert 'temperature' not in call
+
+
+@pytest.mark.parametrize('prompt_caching', [False, True])
+@pytest.mark.asyncio
+async def test_prompt_caching_switch_leaves_non_gpt_6_model_unchanged(prompt_caching):
+    completions = DummyChatCompletions()
+    client = OpenAIGenericClient(
+        config=LLMConfig(api_key='test', model='gpt-4.1-mini'),
+        client=DummyClient(completions),
+        prompt_caching=prompt_caching,
+    )
+
+    await client.generate_response(_messages(), response_model=ResponseModel)
+
+    call = completions.create_calls[0]
+    assert 'extra_body' not in call
+    assert 'max_tokens' in call
+
+
+def test_prompt_caching_is_keyword_only():
+    with pytest.raises(TypeError):
+        positional = (LLMConfig(api_key='test'), None, 100, 'json_schema', None, True)
+        OpenAIGenericClient(*positional)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
     ('model_name', 'token_parameter'),
     [
         ('gpt-5-mini', 'max_completion_tokens'),

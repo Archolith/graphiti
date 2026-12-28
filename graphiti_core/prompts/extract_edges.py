@@ -20,7 +20,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from .models import ChatPrompt, Message
-from .prompt_helpers import to_prompt_json
+from .prompt_helpers import attributes_for_prompt, to_prompt_json
 
 
 class Edge(BaseModel):
@@ -183,6 +183,10 @@ You may use information from the PREVIOUS MESSAGES only to disambiguate referenc
 
 
 def extract_attributes(context: dict[str, Any]) -> list[Message]:
+    existing_attributes = context['existing_attributes']
+    if existing_attributes:
+        # Stored property order differs by backend; sorted keys keep the prompt stable.
+        existing_attributes = attributes_for_prompt(existing_attributes)
     return [
         Message(
             role='system',
@@ -236,7 +240,7 @@ HARD RULES — violating any of these is a failure:
 </REFERENCE TIME>
 
 <EXISTING ATTRIBUTES>
-{to_prompt_json(context['existing_attributes'])}
+{to_prompt_json(existing_attributes)}
 </EXISTING ATTRIBUTES>
 """,
         ),
