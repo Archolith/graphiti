@@ -175,6 +175,39 @@ async def test_similarity_limit_keeps_the_lowest_uuids(driver, data):
     assert [e.uuid for e in edges] == data.edges[:LIMIT]
 
 
+async def test_vectors_pointing_the_same_way_tie(driver, data):
+    # Scaled copies of one vector have the same similarity to any query, but FalkorDB 6 computes
+    # scores about 1e-8 apart. Unrounded, the rows come back in that order and not in uuid order.
+    scales = [1.0, 0.37, 2.9, 0.011, 7.3, 0.59]
+    vec = 'vecf32(row.v)' if driver.provider == GraphProvider.FALKORDB else 'row.v'
+    for match, field, uuids in (
+        ('(x:Entity {uuid: row.uuid})', 'name_embedding', data.nodes),
+        ('()-[x:RELATES_TO {uuid: row.uuid}]->()', 'fact_embedding', data.edges),
+        ('(x:Community {uuid: row.uuid})', 'name_embedding', data.communities),
+    ):
+        await driver.execute_query(
+            f'UNWIND $rows AS row MATCH {match} SET x.{field} = {vec}',
+            rows=[
+                {'uuid': uuid, 'v': [value * scale for value in EMBEDDING]}
+                for uuid, scale in zip(uuids, scales, strict=True)
+            ],
+        )
+    # A row without a vector is left out; it must not break the search.
+    await driver.execute_query(
+        "CREATE (:Entity {uuid: $uuid, name: 'no vector', group_id: $group})",
+        uuid=f'{data.group}-n9',
+        group=data.group,
+    )
+
+    ops, groups, filters, query = driver.search_ops, [data.group], SearchFilters(), [0.3, 0.1, 0.2]
+    nodes = await ops.node_similarity_search(driver, query, filters, groups, 100, 0.5)
+    edges = await ops.edge_similarity_search(driver, query, filters, groups, 100, 0.5)
+    communities = await ops.community_similarity_search(driver, query, groups, 100, 0.5)
+    assert [n.uuid for n in nodes] == data.nodes
+    assert [e.uuid for e in edges] == data.edges
+    assert [c.uuid for c in communities] == data.communities
+
+
 async def test_name_lookup_returns_uuid_order(driver, data):
     found = await driver.entity_node_ops.get_by_names(driver, [WORD], [data.group])
     assert [n.uuid for n in found] == data.nodes

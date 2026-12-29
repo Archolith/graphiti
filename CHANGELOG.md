@@ -55,6 +55,8 @@ What changed from 0.32.1.post7:
   A record with a null group id and no resolver raises, as in upstream.
 - FalkorDB needs engine 6.x (`falkordblite` 1.0.0 or a 6.x server). The range-comparison patch of 0.32.1.post7 is gone
   because 6.x does not have the fault. The `falkordblite` extra does not enforce a version, so check what you install.
+- Vector similarity scores are rounded to 6 decimals on Neo4j and FalkorDB, so equal matches tie and are ordered by uuid
+  on both. FalkorDB 6 otherwise scores them about 1e-8 apart. `min_score` is compared with the rounded score.
 - Python 3.11 or newer.
 
 Dropped: structured summaries (`summarize_context` is gone upstream), the `toString()` range patch, the fulltext ranking

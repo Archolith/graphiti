@@ -118,11 +118,18 @@ def get_nodes_query(name: str, query: str, provider: GraphProvider) -> str:
 
 
 def get_vector_cosine_func_query(vec1, vec2, provider: GraphProvider) -> str:
+    if provider == GraphProvider.RELATE:
+        return f'vector.similarity.cosine({vec1}, {vec2})'
+
     if provider == GraphProvider.FALKORDB:
         # FalkorDB uses a different syntax for regular cosine similarity and Neo4j uses normalized cosine similarity
-        return f'(2 - vec.cosineDistance({vec1}, vecf32({vec2})))/2'
+        score = f'(2 - vec.cosineDistance({vec1}, vecf32({vec2})))/2'
+    else:
+        score = f'vector.similarity.cosine({vec1}, {vec2})'
 
-    return f'vector.similarity.cosine({vec1}, {vec2})'
+    # Rounded so equal similarities tie and fall back to uuid order. FalkorDB 6 scores vectors that
+    # point the same way about 1e-8 apart, so without this the two databases order them differently.
+    return f'round(({score}) * 1000000.0) / 1000000.0'
 
 
 def get_relationships_query(name: str, provider: GraphProvider) -> str:
