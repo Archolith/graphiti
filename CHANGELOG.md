@@ -5,7 +5,10 @@ This file covers the Archolith maintenance fork published as
 The package still imports as `graphiti_core`. For the upstream project's release
 history, see [getzep/graphiti](https://github.com/getzep/graphiti/releases).
 
-## 1.0.1.post1 — unreleased
+## 1.0.1.post1 — 2026-12-29
+
+[Source tag](https://github.com/Archolith/graphiti/tree/v1.0.1.post1) ·
+[PyPI files](https://pypi.org/project/archolith-graphiti-core/1.0.1.post1/)
 
 ### Changed
 

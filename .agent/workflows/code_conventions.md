@@ -36,7 +36,7 @@
 
 ## Fork Rules
 
-- Branch: `menhir/main` is the release base; `menhir/v1` is the unreleased 1.0.1 port. Work in isolated worktrees;
+- Branch: `menhir/main` is the release base; `menhir/v1` was the 1.0.1 port, now merged. Work in isolated worktrees;
   the canonical clone stays on `main`.
 - Baseline: upstream `getzep/graphiti` tag `v1.0.1`, commit `946db6b`.
 - Never blindly merge upstream `main` into the maintenance line; cherry-pick/rebase deliberately in a separate

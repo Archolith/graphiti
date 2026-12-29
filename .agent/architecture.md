@@ -392,7 +392,7 @@ write, embedding or model call.
 ## Topology and update procedure
 
 - `menhir/main` is the release base. Releases come from it.
-- `menhir/v1` is the 1.0.1 port. It is not merged or released yet; its version is `1.0.1.post1` and nothing is tagged.
+- `menhir/v1` was the 1.0.1 port. It is merged into `menhir/main` and released as `1.0.1.post1` (tag `v1.0.1.post1`).
 - A tag `v*.*.*` runs `.github/workflows/release-graphiti-core.yml`: the tag must equal the `pyproject.toml` version, the wheel
   must be named `archolith-graphiti-core` at the version written in that workflow (now `1.0.1.post1`), and it must contain the
   hook modules the workflow lists. A new post release needs both files edited.
